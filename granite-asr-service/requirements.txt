@@ -8,11 +8,11 @@
 # 470m-turboctc). Pinned exactly: the model code lives in transformers itself, so a
 # release can change what the services transcribe. Move it on purpose (Dependabot
 # proposes it) and re-run benchmarks/run_german_eval.py before merging.
-transformers==5.20.2
+transformers==5.24.1
 # Silero VAD for the pause-based chunking and the non-speech gate (transformers_asr.py).
 # 6.x ships its model inside the wheel (nothing is downloaded at run time) and needs
 # only torch.
-silero-vad==6.2.3
+silero-vad==6.3
 fastapi>=0.162.0
 uvicorn[standard]>=0.54.0
 # 0.0.18 fixed a multipart-parsing denial of service reachable by any upload.
