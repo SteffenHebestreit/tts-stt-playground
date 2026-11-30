@@ -11,4 +11,4 @@ soundfile>=0.14.0
 # transitively, which is not something to rely on.
 librosa>=0.11.0
 numpy>=1.26.4,<2.0.0
-httpx>=0.28.1
+httpx>=0.29.0
