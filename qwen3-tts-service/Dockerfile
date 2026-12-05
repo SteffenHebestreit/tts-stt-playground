@@ -57,6 +57,8 @@ COPY app.py .
 # Request-body limit and cross-origin guard, imported by app.py at startup.
 COPY body_limit.py .
 COPY origin_guard.py .
+# CUDA-graph decoding behind the stock model's interface (QWEN3_TTS_CUDA_GRAPHS).
+COPY graphed_model.py .
 
 # Pre-download model during build (cached in Docker layer)
 # Uncomment to bake model into image for faster startup:

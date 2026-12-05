@@ -47,6 +47,8 @@ def cuda(monkeypatch):
     """Pretend to be on a CUDA device and record the cache calls."""
     m = load_app()
     monkeypatch.setattr(m, "device", "cuda")
+    # The stock loading path is what these measure; test_qwen3_tts_cuda_graphs.py has the graphed one.
+    monkeypatch.setitem(sys.modules, "faster_qwen3_tts", None)
     events = []
     monkeypatch.setattr(m.torch.cuda, "empty_cache", lambda: events.append("empty_cache"), raising=False)
     return m, events
@@ -183,6 +185,7 @@ def test_cuda_loading_uses_bfloat16_on_the_first_gpu(monkeypatch):
     m = load_app()
     monkeypatch.setattr(m, "device", "cuda")
     monkeypatch.setitem(sys.modules, "flash_attn", None)       # not installed
+    monkeypatch.setitem(sys.modules, "faster_qwen3_tts", None)  # the stock path
     loads = _record_loads(monkeypatch)
     m.load_model(BASE_06)
     (_, kwargs), = loads
