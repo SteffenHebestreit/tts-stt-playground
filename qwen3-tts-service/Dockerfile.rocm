@@ -35,6 +35,8 @@ COPY app.py .
 # Request-body limit and cross-origin guard, imported by app.py at startup.
 COPY body_limit.py .
 COPY origin_guard.py .
+# CUDA-graph decoding (QWEN3_TTS_CUDA_GRAPHS; off on ROCm unless set to `on`).
+COPY graphed_model.py .
 
 EXPOSE 5004
 

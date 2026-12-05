@@ -300,6 +300,7 @@ services:
       QWEN3_TTS_MODEL: {{ q(values.qwen3_tts_model) }}
       QWEN3_DEFAULT_LANGUAGE: "German"
       QWEN3_TTS_ATTN_IMPLEMENTATION: "auto"
+      QWEN3_TTS_CUDA_GRAPHS: "auto"
       MAX_TEXT_CHARS: "5000"
       MAX_UPLOAD_MB: "20"
       QWEN3_TTS_REF_MAX_SECONDS: "60"

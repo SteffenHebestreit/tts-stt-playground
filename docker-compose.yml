@@ -1086,6 +1086,9 @@ services:
       # auto | sdpa | eager | flash_attention_2. The image ships no flash-attn,
       # so auto means SDPA.
       QWEN3_TTS_ATTN_IMPLEMENTATION: ${QWEN3_TTS_ATTN_IMPLEMENTATION:-auto}
+      # auto | on | off. auto decodes through CUDA graphs on an NVIDIA GPU (3-5x
+      # faster); on also tries them on ROCm; off keeps the stock decoder.
+      QWEN3_TTS_CUDA_GRAPHS: ${QWEN3_TTS_CUDA_GRAPHS:-auto}
       MAX_TEXT_CHARS: ${QWEN3_TTS_MAX_TEXT_CHARS:-5000}
       MAX_UPLOAD_MB: ${QWEN3_TTS_MAX_UPLOAD_MB:-20}
       # A reference clip that decodes to more seconds than this is refused (413),

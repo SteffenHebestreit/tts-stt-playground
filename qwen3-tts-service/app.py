@@ -32,6 +32,7 @@ from typing import Optional
 import uvicorn
 
 from body_limit import BodyLimitMiddleware
+from graphed_model import GraphedModel
 from origin_guard import OriginGuardMiddleware, parse_allowed_origins
 
 logging.basicConfig(level=logging.INFO)
@@ -293,6 +294,13 @@ REF_MAX_SECONDS = _number(
 # package imports on CUDA, else SDPA); the image no longer ships flash-attn, so
 # that means SDPA unless you built your own image.
 ATTN_IMPLEMENTATION = (os.getenv("QWEN3_TTS_ATTN_IMPLEMENTATION") or "auto").strip().lower()
+
+# Decoder (graphed_model.py). `auto` replays the decode step as CUDA graphs
+# (faster-qwen3-tts, which the image ships) on an NVIDIA GPU: 3-5x faster than
+# the stock decoder, which spends its time launching kernels, not running them.
+# `on` tries the graphs on ROCm as well, where they are untested; `off` keeps
+# the stock decoder everywhere.
+CUDA_GRAPHS = (os.getenv("QWEN3_TTS_CUDA_GRAPHS") or "auto").strip().lower()
 
 # Unset or empty means no CORS headers at all (it used to mean "*"); "*" only when
 # it is written down (and logged); otherwise an explicit list. origin_guard.py.
@@ -585,6 +593,100 @@ def _attn_implementation() -> str:
     return "flash_attention_2"
 
 
+def _graph_engine():
+    """The faster-qwen3-tts model class for this load, or None for the stock decoder."""
+    wanted = CUDA_GRAPHS
+    if wanted not in ("auto", "on", "off"):
+        logger.warning("Ignoring unknown QWEN3_TTS_CUDA_GRAPHS=%r; using auto", wanted)
+        wanted = "auto"
+    if wanted == "off" or device != "cuda":
+        return None
+    if getattr(getattr(torch, "version", None), "hip", None) and wanted != "on":
+        logger.info("ROCm: the stock decoder runs (QWEN3_TTS_CUDA_GRAPHS=on tries CUDA graphs)")
+        return None
+    try:
+        from faster_qwen3_tts import FasterQwen3TTS
+    except Exception as e:
+        # Not installed (a custom image), or a release that does not import against
+        # this qwen-tts: the stock decoder still works, only slower.
+        log = logger.warning if wanted == "on" else logger.info
+        log("faster-qwen3-tts unavailable (%s: %s); the stock decoder runs", type(e).__name__, e)
+        return None
+    return FasterQwen3TTS
+
+
+def _load_graphed(engine, model_name):
+    """`model_name` decoding through CUDA graphs, or None when they cannot be set up."""
+    try:
+        fast = engine.from_pretrained(
+            model_name,
+            device="cuda:0",
+            dtype=torch.bfloat16,
+            attn_implementation=_attn_implementation(),
+        )
+    except Exception as e:
+        logger.warning(
+            "Loading '%s' with CUDA graphs failed (%s: %s); loading it with the stock decoder",
+            model_name, type(e).__name__, e)
+        gc.collect()
+        torch.cuda.empty_cache()
+        return None
+    model = GraphedModel(fast)
+    model.warmup()
+    return model
+
+
+# The warm-up utterance: a few frames are enough to run every lazy initialisation.
+_WARM_UP_TEXT = "Hallo."
+_WARM_UP_FRAMES = 8
+
+
+def _warm_up(model, model_name) -> None:
+    """Speak a few frames once on the GPU, inside the load, for the first request's sake.
+
+    The first generation after every load spent about 4.7 s more in its prefill
+    than any later one (0.6B Base, RTX 3050, CUDA graphs already captured):
+    initialisation the library defers to the first real forward pass. It is paid
+    here, while /ready still says "loading", instead of by whoever speaks next. A
+    Base model speaks with a prompt made from a second of silence. A failure only
+    costs the speed-up: the model is loaded either way.
+    """
+    if device != "cuda":
+        return
+    capabilities = AVAILABLE_MODELS.get(model_name, {}).get("capabilities", [])
+    started = time.time()
+    try:
+        if "voice_clone" in capabilities:
+            silence = (np.zeros(24000, dtype=np.float32), 24000)
+            prompt = model.create_voice_clone_prompt(ref_audio=silence, x_vector_only_mode=True)
+            model.generate_voice_clone(text=_WARM_UP_TEXT, language="Auto", voice_clone_prompt=prompt,
+                                       max_new_tokens=_WARM_UP_FRAMES)
+        elif "custom_voice" in capabilities:
+            speakers = _model_speakers(model) or BUILTIN_SPEAKERS
+            model.generate_custom_voice(text=_WARM_UP_TEXT, speaker=speakers[0], language="Auto",
+                                        max_new_tokens=_WARM_UP_FRAMES)
+        elif "voice_design" in capabilities:
+            model.generate_voice_design(text=_WARM_UP_TEXT, instruct="A calm voice.", language="Auto",
+                                        max_new_tokens=_WARM_UP_FRAMES)
+        else:
+            return
+    except Exception as e:
+        logger.warning("Warm-up generation failed (%s: %s); the first request pays for it",
+                       type(e).__name__, e)
+        return
+    logger.info("Warm-up generation took %.2fs", time.time() - started)
+
+
+def _engine_status() -> dict:
+    """What decodes for /status: `cuda_graphs` or `stock`, and why the graphs were given up."""
+    model = tts_model
+    if model is None:
+        return {"engine": None}
+    if isinstance(model, GraphedModel):
+        return {"engine": "stock" if model.broken else "cuda_graphs", "cuda_graphs_error": model.broken}
+    return {"engine": "stock"}
+
+
 def load_model(model_name=None):
     """Load a Qwen3-TTS model by name.  Unloads the previous model first if switching."""
     global tts_model, model_loaded, current_model_name, _loading, _last_load_error
@@ -608,18 +710,22 @@ def load_model(model_name=None):
                 "Model '%s' is not in the registry: every endpoint will refuse it "
                 "because its capabilities are unknown", model_name)
         logger.info(f"Loading Qwen3-TTS model: {model_name}")
-        from qwen_tts import Qwen3TTSModel
+        engine = _graph_engine()
+        tts_model = _load_graphed(engine, model_name) if engine is not None else None
+        if tts_model is None:
+            from qwen_tts import Qwen3TTSModel
 
-        tts_model = Qwen3TTSModel.from_pretrained(
-            model_name,
-            device_map=f"{device}:0" if device == "cuda" else "cpu",
-            dtype=torch.bfloat16 if device == "cuda" else torch.float32,
-            attn_implementation=_attn_implementation(),
-        )
+            tts_model = Qwen3TTSModel.from_pretrained(
+                model_name,
+                device_map=f"{device}:0" if device == "cuda" else "cpu",
+                dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+                attn_implementation=_attn_implementation(),
+            )
+        _warm_up(tts_model, model_name)
         model_loaded = True
         current_model_name = model_name
         _last_load_error = None
-        logger.info(f"Qwen3-TTS model '{model_name}' loaded on {device}")
+        logger.info(f"Qwen3-TTS model '{model_name}' loaded on {device} ({_engine_status()['engine']} decoder)")
     except Exception as e:
         _last_load_error = f"{type(e).__name__}: {e}"[:300]
         logger.error(f"Failed to load Qwen3-TTS model: {e}", exc_info=True)
@@ -957,6 +1063,7 @@ async def status():
         "default_language": DEFAULT_LANGUAGE,
         "builtin_speakers": speakers,
         "speakers_source": speakers_source,
+        **_engine_status(),
     }
     if torch.cuda.is_available():
         status_info["gpu_name"] = torch.cuda.get_device_name(0)

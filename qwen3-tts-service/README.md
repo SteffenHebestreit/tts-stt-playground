@@ -107,6 +107,7 @@ An unexpected failure is a `500` with a generic message and a request id (also i
 | `QWEN3_TTS_MODEL` | `Qwen/Qwen3-TTS-12Hz-0.6B-Base` | Initial model variant |
 | `QWEN3_DEFAULT_LANGUAGE` | `German` | Language for `auto` / omitted `lang`. `Auto` = model inference. |
 | `QWEN3_TTS_ATTN_IMPLEMENTATION` | `auto` | `auto` (FlashAttention-2 only if `flash_attn` imports on CUDA, else SDPA), `sdpa`, `eager` or `flash_attention_2`. The image ships no `flash-attn`, so `auto` means SDPA. |
+| `QWEN3_TTS_CUDA_GRAPHS` | `auto` | Decoder. `auto` replays the decode step as CUDA graphs ([faster-qwen3-tts](https://github.com/andimarafioti/faster-qwen3-tts), shipped in the image) on an NVIDIA GPU, `on` tries that on ROCm too, `off` keeps the stock decoder. See [Decoder](#decoder). |
 | `MAX_TEXT_CHARS` | `5000` | Longest accepted text field |
 | `MAX_UPLOAD_MB` | `20` | Largest accepted reference upload |
 | `QWEN3_TTS_REF_MAX_SECONDS` | `60` | Longest accepted reference clip (`413`) for `/clone`, `/clone-with-ref-text` and `/voices/save` |
@@ -150,6 +151,33 @@ during a first-time download. `/ready` is `503 loading` until the model is in,
 generically; the exception is in the service log); the next request retries. It stays `200` for a model that was unloaded on
 purpose. A request that arrives during the load waits for it rather than loading
 a second copy.
+
+## Decoder
+
+The stock decoder runs one codec frame at a time and spends most of each frame
+launching small kernels, so it is slow on any card. With
+`QWEN3_TTS_CUDA_GRAPHS=auto` (the default) the service loads the model through
+faster-qwen3-tts, which captures the decode step as CUDA graphs and replays it.
+On a GPU the load ends with a few frames of throwaway speech: the first generation
+after a load used to spend about 4.7 s more than any later one, and that is now
+paid while `/ready` still says `loading` (a whole load or switch takes 6-12 s on
+an RTX 3050). With a saved voice:
+
+| Model | Card | Stock | CUDA graphs |
+|-------|------|-------|-------------|
+| 0.6B Base | RTX 5060 Ti | 0.5x real time | 2.7-2.9x |
+| 0.6B Base | RTX 3050 | | 1.7-1.8x |
+| 1.7B Base | RTX 5060 Ti | | 2.2-2.5x |
+| 1.7B Base | RTX 3050 | | 1.3-1.4x |
+
+Everything else (voice prompts, speakers, the endpoints) is unchanged. The stock
+model the graphs are built on speaks a text over 1000 characters (the graphs'
+static cache would cut it off), and, after a graph run failed on a text it then
+spoke, everything until the next load. `/status` says which decoder runs
+(`engine`: `cuda_graphs` or `stock`) and why the graphs were given up
+(`cuda_graphs_error`). Generation is serialised on the graphs whatever
+`TTS_MAX_CONCURRENCY` says, and a list of sentences is spoken one after another
+rather than as one batch.
 
 ## Requirements
 

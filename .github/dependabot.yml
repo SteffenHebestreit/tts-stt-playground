@@ -122,6 +122,8 @@ updates:
       - {dependency-name: librosa, versions: [">=1.0.0,<2.0.0"]}
       # As for qwen3-asr in #109 (#74): numpy stays on 1.26.x; 2.x is a real switch no service needs (#133).
       - {dependency-name: numpy, versions: [">=2.0.0,<3.0.0"]}
+      # 0.4+ needs transformers 5 and qwen-tts-hf; the service runs qwen-tts on transformers 4.57.
+      - {dependency-name: faster-qwen3-tts, versions: [">=0.4.0"]}
 
   - package-ecosystem: pip
     directory: /parakeet-asr-service

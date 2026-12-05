@@ -130,6 +130,7 @@ services:
     volumes:
       - "./qwen3-tts-service/app.py:/app/app.py"
       - "./qwen3-tts-service/body_limit.py:/app/body_limit.py"
+      - "./qwen3-tts-service/graphed_model.py:/app/graphed_model.py"
       - "./qwen3-tts-service/origin_guard.py:/app/origin_guard.py"
 
   frontend-service:
