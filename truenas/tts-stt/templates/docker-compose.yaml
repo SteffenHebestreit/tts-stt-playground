@@ -416,11 +416,13 @@ services:
     environment:
       NVIDIA_VISIBLE_DEVICES: {{ q(values.gpu_device_id) }}
       NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
-      COHERE_ASR_MODEL: "evewashere/cohere-transcribe-03-2026-ungated"
+      COHERE_ASR_MODEL: {{ q(values.cohere_asr_model) }}
       COHERE_ASR_REVISION: ""
       COHERE_ASR_SHA256: ""
       HF_TOKEN: ""
       COHERE_ASR_DEFAULT_LANGUAGE: "de"
+      COHERE_ASR_TRANSCRIPT_MODE: "verbatim"
+      COHERE_ASR_WORD_TIMESTAMPS: "10ms"
       COHERE_ASR_CHUNK_S: "30"
       COHERE_ASR_BATCH_SIZE: "4"
       COHERE_ASR_MAX_NEW_TOKENS: ""

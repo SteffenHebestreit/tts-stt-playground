@@ -423,6 +423,8 @@ def test_the_custom_app_file_settings_and_the_form_agree_on_the_defaults_they_sh
     assert by_name["stt_default_language"] == stt["STT_DEFAULT_LANGUAGE"]
     assert by_name["qwen3_tts_model"] == qwen_tts["QWEN3_TTS_MODEL"]
     assert by_name["qwen3_asr_model"] == qwen_asr["QWEN3_ASR_MODEL"]
+    assert by_name["cohere_asr_model"] == env_mapping(app_compose()["cohere-asr-service"])["COHERE_ASR_MODEL"]
+    assert by_name["granite_asr_model"] == env_mapping(app_compose()["granite-asr-service"])["GRANITE_ASR_MODEL"]
     assert str(by_name["model_ttl"]) == stt["MODEL_TTL"] == stt["STT_MODEL_TTL"]
     assert by_name["allowed_origins"] == frontend["ALLOWED_ORIGINS"]
     assert by_name["trusted_origins"] == frontend["TRUSTED_ORIGINS"]

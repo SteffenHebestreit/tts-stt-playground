@@ -17,7 +17,7 @@ A self-hosted, Docker-based platform for text-to-speech synthesis, speech-to-tex
 | **Canary-ASR** | 5006 | Optional fastest STT — en/de/es/fr with punctuation (NeMo) |
 | **Chatterbox-TTS** | 5007 | Optional multilingual TTS + voice cloning (MIT, watermarked) |
 | **Magpie-TTS** | 5008 | Optional multilingual TTS with five built-in voices, reads numbers and dates correctly (NVIDIA NeMo) |
-| **Cohere-ASR** | 5009 | Optional STT — Cohere Transcribe 2B, 14 languages incl. German (transformers) |
+| **Cohere-ASR** | 5009 | Optional STT — Cohere Transcribe 2 (2B or 450M Nano; 03-2026 selectable), 14 languages incl. German, word timestamps (transformers) |
 | **Granite-ASR** | 5010 | Optional STT — IBM Granite Speech 5.0, keyword biasing, or the fast 470m TurboCTC (transformers) |
 | **vLLM-ASR** | 5011 | Optional STT — Granite, Cohere, Qwen3-ASR or Whisper turbo German under vLLM's continuous batching, for throughput (image built locally) |
 
@@ -294,11 +294,14 @@ Use smaller models (`WHISPER_MODEL_SIZE=small`, `WHISPER_MODEL=small`) to improv
 - Opt-in: profile `parakeet-asr` / `canary-asr` plus `ENABLE_PARAKEET_ASR` / `ENABLE_CANARY_ASR` on the frontend
 
 ### Speech Recognition — Cohere Transcribe (optional)
-- Cohere's `cohere-transcribe-03-2026` (2B, Apache-2.0, conformer encoder-decoder) through transformers' own classes, no remote code: Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese
-- No language detection: `auto` and no language mean `COHERE_ASR_DEFAULT_LANGUAGE` (`de`); a language it does not know is a 422
-- The official repository is gated. The default is an ungated mirror pinned to one commit, and the service loads its `model.safetensors` only if it has the official SHA-256 (`COHERE_ASR_SHA256`); `COHERE_ASR_MODEL=CohereLabs/cohere-transcribe-03-2026` with `HF_TOKEN` uses the original
-- A voice activity detector (Silero) decides what the model hears, so silence and noise do not come back as words, and long recordings are cut in their pauses into pieces of at most 30 s. The model has no timestamps: each segment is one such piece
-- About 4.2 GB of VRAM and a first-start download of 4.1 GB. Measured on an RTX 4080 on 100 MLS German clips: 5.1 % WER, 0.4 s median per clip
+- Cohere Transcribe 2 by default: `CohereLabs/cohere-transcribe-2.0` (2B) or `CohereLabs/cohere-transcribe-2.0-nano` (450M), Apache-2.0 and not gated, through transformers' own classes (5.27), no remote code: Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese
+- Every word is timed by the model itself (`words` in the answer, 10 ms resolution by default, `COHERE_ASR_WORD_TIMESTAMPS`); on `/v1/audio/transcriptions` with `timestamp_granularities[]=word`. No diarization
+- `auto` lets the model detect the language, but it does not say which (`language` is `null`; less reliable on chunks under 4 s, which the answer warns about). No language means `COHERE_ASR_DEFAULT_LANGUAGE` (`de`); a language it does not know is a 422
+- `transcript_mode`: `verbatim` (default, keeps fillers and repetitions) or `clean`, per request or `COHERE_ASR_TRANSCRIPT_MODE`
+- Or `COHERE_ASR_MODEL=evewashere/cohere-transcribe-03-2026-ungated`, the older 2B (no detection, no word timestamps): its official repository is gated, so this is an ungated mirror pinned to one commit, and the service loads its `model.safetensors` only if it has the official SHA-256 (`COHERE_ASR_SHA256`); `CohereLabs/cohere-transcribe-03-2026` with `HF_TOKEN` uses the original. Every choice is pinned to one commit
+- A voice activity detector (Silero) decides what the model hears, so silence and noise do not come back as words, and long recordings are cut in their pauses into pieces of at most 30 s; each segment is one such piece
+- First-start download and VRAM for the weights: about 4.3 GB (2B), 0.9 GB (Nano), 4.1 GB (03-2026). 03-2026 measured on an RTX 4080 on 100 MLS German clips: 5.1 % WER, 0.4 s median per clip; Transcribe 2 is not measured here yet
+- Under vLLM (`vllm-asr-service`) only 03-2026 for now: Transcribe 2 needs the pre-release image `vllm/vllm-openai:cohere-asr-v2`, and that service stays on a vLLM release
 - Opt-in: profile `cohere-asr` plus `ENABLE_COHERE_ASR` on the frontend. Details: [cohere-asr-service/README.md](cohere-asr-service/README.md)
 
 ### Speech Recognition — IBM Granite Speech (optional)
@@ -443,9 +446,9 @@ clone voices (`/clone`, `/voices/save`). No language means German (`QWEN3_DEFAUL
 ### Cohere-ASR (port 5009) and Granite-ASR (port 5010)
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| POST | `/transcribe` | Transcribe audio (`audio`, `language`; Granite also `keywords`, and reads `initial_prompt` as keywords). 422 for a language the model does not know; `speech_seconds`, `chunks`, `truncated` and `warnings` in the answer |
+| POST | `/transcribe` | Transcribe audio (`audio`, `language`; Cohere also `transcript_mode`; Granite also `keywords`, and reads `initial_prompt` as keywords). 422 for a language the model does not know; `speech_seconds`, `chunks`, `truncated` and `warnings` in the answer, and with Cohere Transcribe 2 `words` |
 | POST | `/unload` | Free the VRAM now (409 while a request is running) |
-| GET | `/status` | Model, revision, weights check, supported languages, VAD, queue and GPU memory |
+| GET | `/status` | Model, family, revision, weights check, supported languages, whether `auto` detects, VAD, queue and GPU memory |
 | GET | `/ready` | Readiness (503 while the model loads or after a failed load, including weights that fail the SHA-256 check) |
 | GET | `/health` | Health check |
 

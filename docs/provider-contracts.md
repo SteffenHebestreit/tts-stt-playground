@@ -408,11 +408,15 @@ Request:
 - optional form field `initial_prompt` (what the gateway sends for `prompt`; read by `whisper`, by
   `granite-asr` as its keyword list, by `vllm-asr` as its model takes it; ignored, with a warning, by
   `cohere-asr`)
+- optional form field `transcript_mode` (read by `cohere-asr` with Cohere Transcribe 2: `verbatim`
+  or `clean`; the others do not read it)
 
 Response:
 
 - `text`: string
 - `segments`: array of `{start, end, text, ...}` when available
+- `words`: optional array of `{word, start, end}` (seconds from the start of the file), from
+  providers that time words (`cohere-asr` with Cohere Transcribe 2)
 - `language`: optional string
 - `duration`: optional number (it is what lets `benchmarks/run_german_eval.py` report a real-time factor)
 
@@ -432,16 +436,19 @@ Per-service differences worth knowing:
   Segments carry no `confidence`, because the model has none. `/detect_language` analyses only the
   first piece.
 - `parakeet` and `canary` add a per-file `status` to the error entries of `POST /transcribe-batch`.
-- `cohere-asr` and `granite-asr` have no timestamps from their models: each segment is one of the
-  service's own chunks, cut in pauses and at most `COHERE_ASR_CHUNK_S` / `GRANITE_ASR_CHUNK_S` seconds
-  long (30 by default). Only what the voice activity detector calls speech is transcribed. They add
-  `speech_seconds`, `chunks`, `truncated` and `warnings` at the top level (and `truncated` on a
-  segment that hit the token cap); `granite-asr` also takes a `keywords` field (and reads
-  `initial_prompt` the same way, a comma, semicolon or newline separated list of at most 2000) and
-  reports how many it applied in `keywords`. A failed SHA-256 check of the weights is a failed load
-  (`/ready` 503 `load_failed`, `weights_check: failed` in `/status`). `GET /status` reports
-  `supported_languages`, `default_language` and `current_model`; the gateway reads them for
-  `granite-asr`'s language list as it does for Canary's.
+- `cohere-asr` and `granite-asr`: each segment is one of the service's own chunks, cut in pauses and
+  at most `COHERE_ASR_CHUNK_S` / `GRANITE_ASR_CHUNK_S` seconds long (30 by default). Only what the
+  voice activity detector calls speech is transcribed. They add `speech_seconds`, `chunks`,
+  `truncated` and `warnings` at the top level (and `truncated` on a segment that hit the token cap);
+  `granite-asr` also takes a `keywords` field (and reads `initial_prompt` the same way, a comma,
+  semicolon or newline separated list of at most 2000) and reports how many it applied in
+  `keywords`. `cohere-asr` with Cohere Transcribe 2 (its default model) adds `words` (its own word
+  timestamps) and `transcript_mode`, takes `transcript_mode` (`verbatim`, `clean`; **422** for
+  anything else) and detects the language for an explicit `auto` (`language` is then `null`); with
+  03-2026 it has none of these. A failed SHA-256 check of the weights is a failed load (`/ready` 503
+  `load_failed`, `weights_check: failed` in `/status`). `GET /status` reports
+  `supported_languages`, `default_language` and `current_model` (`cohere-asr` also
+  `language_detection`); the gateway reads them for both language lists as it does for Canary's.
 - `vllm-asr` answers like `cohere-asr`/`granite-asr` (chunks of at most `VLLM_ASR_CHUNK_S`, 28 s; the
   same speech gate), but runs `vllm serve` for the model `VLLM_ASR_MODEL` names and sends every chunk
   of a request to it at once. Its `/status` adds `model_family`, `offered_models` and an `engine`

@@ -153,17 +153,29 @@ questions:
       show_if: [["use_gpu", "=", true]]
 
   - variable: enable_cohere
-    label: Cohere-ASR (Cohere Transcribe, 2B, 14 languages, about 4.2 GB VRAM)
+    label: Cohere-ASR (Cohere Transcribe 2, 14 languages, about 4.3 GB VRAM, or 0.9 GB with Nano)
     description: >-
       German, English, French, Spanish, Italian, Portuguese, Dutch, Polish, Greek, Arabic,
-      Chinese, Japanese, Korean and Vietnamese. No language detection: the language comes from
-      the request (German otherwise). Silence and noise are filtered out before the model.
-      Apache-2.0; downloaded from an ungated mirror whose weights are checked against Cohere's.
+      Chinese, Japanese, Korean and Vietnamese, with a time for every word. The language comes
+      from the request (German otherwise); "auto" lets Transcribe 2 detect it. Silence and noise
+      are filtered out before the model. Apache-2.0.
     group: Optional services
     schema:
       type: boolean
       default: false
       show_if: [["use_gpu", "=", true]]
+
+  - variable: cohere_asr_model
+    label: Cohere model
+    group: Optional services
+    schema:
+      type: string
+      default: CohereLabs/cohere-transcribe-2.0
+      enum:
+        - {value: CohereLabs/cohere-transcribe-2.0, description: Cohere Transcribe 2 (2B, word timestamps, language detection, about 4.3 GB VRAM)}
+        - {value: CohereLabs/cohere-transcribe-2.0-nano, description: Cohere Transcribe 2 Nano (450M, the same features, about 0.9 GB VRAM)}
+        - {value: evewashere/cohere-transcribe-03-2026-ungated, description: Cohere Transcribe 03-2026 (2B, no detection or word timestamps; weights checked against Cohere's digest)}
+      show_if: [["enable_cohere", "=", true]]
 
   - variable: enable_granite
     label: Granite-ASR (IBM Granite Speech 5.0, about 4.7 GB VRAM, or 1.2 GB with the 470m)

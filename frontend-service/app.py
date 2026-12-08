@@ -1363,7 +1363,12 @@ _BUILT_ENTRIES: dict = {}
 # Providers whose language list follows the checkpoint their service runs: the
 # service's /status replaces the built-in list (see "settings the backends report"),
 # and the value names them in the selector, "<name> (<model>, <languages>)".
-_LANGUAGE_DISCOVERY = {"canary": "Canary", "granite-asr": "Granite Speech", "vllm-asr": "vLLM"}
+_LANGUAGE_DISCOVERY = {"canary": "Canary", "cohere-asr": "Cohere Transcribe", "granite-asr": "Granite Speech",
+                       "vllm-asr": "vLLM"}
+# Of those, the ones whose /status also says whether the checkpoint detects the
+# language (`language_detection`): the selector offers "Auto-Detect" exactly when it
+# does (Cohere Transcribe 2 detects, 03-2026 does not).
+_DETECTION_FROM_STATUS = frozenset({"cohere-asr"})
 
 
 _NO_OVERRIDE = object()
@@ -2044,16 +2049,18 @@ def _build_provider_registry(flags: Mapping[str, Any], defaults: Mapping[str, An
     if flags["ENABLE_COHERE_ASR"]:
         providers["cohere-asr"] = {
             "kind": "stt",
-            "display_name": "Cohere Transcribe (2B, 14 languages)",
+            "display_name": "Cohere Transcribe 2 (2B, 14 languages)",
             "short_name": "Cohere ASR",
             "internal_url": COHERE_ASR_SERVICE_URL,
             "health_endpoint": "/health",
-            # Segments are the service's own chunks (cut in pauses, at most 30 s):
-            # the model has no timestamps.
+            # Segments are the service's own chunks (cut in pauses, at most 30 s);
+            # Transcribe 2 also times every word (`words` in the answer).
             "capabilities": ["transcribe", "segments", "model_unload"],
-            # No language identification at all: "auto" and no language mean
-            # COHERE_ASR_DEFAULT_LANGUAGE, so there is no "auto" entry below.
-            "language_detect": False,
+            # The default checkpoint's: Transcribe 2 detects the language for "auto"
+            # (without saying which); 03-2026 cannot, and its /status turns this and
+            # the "auto" entry off (_DETECTION_FROM_STATUS). No language means
+            # COHERE_ASR_DEFAULT_LANGUAGE either way.
+            "language_detect": True,
             "contracts": {
                 "transcribe": "stt-form-v1",
             },
@@ -2063,8 +2070,10 @@ def _build_provider_registry(flags: Mapping[str, Any], defaults: Mapping[str, An
                     "enable_segmentation": True,
                 },
                 # The model's 14 languages (cohere-asr-service/cohere_support.py),
-                # the default first, then by name.
+                # the default first, then by name, after "auto". The service's /status
+                # replaces the list: see _LANGUAGE_DISCOVERY.
                 "languages": [
+                    {"value": "auto", "label": "Auto-Detect"},
                     {"value": "de", "label": "German"},
                     {"value": "ar", "label": "Arabic"},
                     {"value": "zh", "label": "Chinese"},
@@ -2412,8 +2421,12 @@ def _reset_canary_languages() -> None:
         state["epoch"] += 1
 
 
-def _apply_language_status(entry: dict, payload: Any, label: str) -> bool:
-    """Put the languages (and model) a /status reports into the provider's registry entry."""
+def _apply_language_status(entry: dict, payload: Any, label: str, detection: bool = False) -> bool:
+    """Put the languages (and model) a /status reports into the provider's registry entry.
+
+    *detection*: the provider's /status also says whether its checkpoint detects the
+    language (`language_detection`); "Auto-Detect" leads the list exactly when it does.
+    """
     if not isinstance(payload, dict) or not isinstance(payload.get("supported_languages"), list):
         return False
     codes = []
@@ -2430,7 +2443,12 @@ def _apply_language_status(entry: dict, payload: Any, label: str) -> bool:
         current = (settings.get("defaults") or {}).get("language")
         default = current if current in codes else codes[0]
     ordered = sorted(codes, key=lambda c: (c != default, _LANGUAGE_NAMES.get(c, c.upper())))
-    settings["languages"] = [{"value": c, "label": _LANGUAGE_NAMES.get(c, c.upper())} for c in ordered]
+    languages = [{"value": c, "label": _LANGUAGE_NAMES.get(c, c.upper())} for c in ordered]
+    if detection:
+        entry["language_detect"] = payload.get("language_detection") is True
+        if entry["language_detect"]:
+            languages.insert(0, {"value": "auto", "label": "Auto-Detect"})
+    settings["languages"] = languages
     settings["defaults"] = {**(settings.get("defaults") or {}), "language": default}
 
     model = payload.get("current_model")
@@ -2476,12 +2494,13 @@ async def _refresh_provider_languages(provider_id: str) -> None:
     # longer shown, and the reset it made has to stand, so the next page load asks for the new one.
     if state["epoch"] != epoch or PROVIDER_REGISTRY["providers"].get(provider_id) is not entry:
         return
-    if _apply_language_status(entry, payload, _LANGUAGE_DISCOVERY[provider_id]):
+    if _apply_language_status(entry, payload, _LANGUAGE_DISCOVERY[provider_id],
+                              detection=provider_id in _DETECTION_FROM_STATUS):
         state["next_at"] = now + _CANARY_LANGUAGE_REFRESH_S
 
 
 async def _refresh_canary_languages() -> None:
-    """Refresh the language lists of every enabled provider that reports its own (Canary, Granite)."""
+    """Refresh the language lists of every enabled provider that reports its own (_LANGUAGE_DISCOVERY)."""
     await asyncio.gather(*(
         _refresh_provider_languages(provider_id)
         for provider_id in _LANGUAGE_DISCOVERY
@@ -3453,6 +3472,11 @@ async def _build_frontend_stt_payload(provider_id: str, form, contract: str) -> 
         prompt = form.get("prompt")
         if isinstance(prompt, str) and prompt.strip():
             data["initial_prompt"] = prompt.strip()
+        # Cohere Transcribe 2's `verbatim` or `clean`; the service checks the value,
+        # the other stt-form-v1 services do not read the field.
+        transcript_mode = form.get("transcript_mode")
+        if isinstance(transcript_mode, str) and transcript_mode.strip():
+            data["transcript_mode"] = transcript_mode.strip()
         return "/transcribe", data, files
 
     if contract == "openai-audio-transcriptions-v1":
@@ -3488,6 +3512,25 @@ def _finite_float(value: Any) -> Optional[float]:
     return result if result == result and result not in (float("inf"), float("-inf")) else None
 
 
+def _normalized_words(raw: Any) -> Optional[list]:
+    """A backend's word timings as ``{word, start, end}`` (None when it sent none).
+
+    Only cohere-asr sends them (Cohere Transcribe 2); a word without text or a time
+    that is not a number is left out.
+    """
+    if not isinstance(raw, list):
+        return None
+    words = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        word = str(item.get("word") or "").strip()
+        start, end = _finite_float(item.get("start")), _finite_float(item.get("end"))
+        if word and start is not None and end is not None:
+            words.append({"word": word, "start": start, "end": max(start, end)})
+    return words
+
+
 def _normalize_frontend_stt_response(payload: dict, contract: str) -> dict:
     """Normalize provider transcription payloads into the shared browser-facing STT shape."""
     if not isinstance(payload, dict):
@@ -3515,12 +3558,16 @@ def _normalize_frontend_stt_response(payload: dict, contract: str) -> dict:
     language = payload.get("language")
     normalized_duration = _finite_float(payload.get("duration"))
 
-    return {
+    normalized = {
         "text": text,
         "segments": segments,
         "language": language or None,
         "duration": normalized_duration,
     }
+    words = _normalized_words(payload.get("words"))
+    if words is not None:
+        normalized["words"] = words
+    return normalized
 
 
 # Path parameters are interpolated straight into the upstream URL, and Starlette

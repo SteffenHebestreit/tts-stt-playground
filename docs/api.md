@@ -175,8 +175,9 @@ curl http://your-host:3000/v1/audio/speech \
 | `response_format` | `json` | `json`, `text`, `verbose_json`, `srt` or `vtt`. |
 | `temperature` | `0` | Forwarded where supported. |
 | `stream` | `false` | Accepted and ignored (spec-legal for `whisper-1`). |
+| `timestamp_granularities[]` | `segment` | `word` adds `words` (`word`, `start`, `end`) to `verbose_json` when the provider times words: `cohere-asr` with Cohere Transcribe 2. Elsewhere there are segments only. Segments are always there. |
 
-Any other spec field (`timestamp_granularities`, `chunking_strategy`, `keywords`, `include`, …)
+Any other spec field (`chunking_strategy`, `keywords`, `include`, …)
 is **accepted and ignored** rather than rejected — the spec grows, and a 422 on an unrecognised
 field breaks clients that send newer parameters harmlessly.
 
@@ -187,6 +188,9 @@ field breaks clients that send newer parameters harmlessly.
 // response_format=verbose_json (segment fields abridged)
 { "task": "transcribe", "language": "de", "duration": 3.2, "text": "guten tag",
   "segments": [ { "id": 0, "start": 0.0, "end": 3.2, "text": "guten tag", "avg_logprob": -0.2, "no_speech_prob": 0.01 } ] }
+
+// verbose_json with timestamp_granularities[]=word, from cohere-asr (Transcribe 2)
+{ ..., "words": [ { "word": "guten", "start": 0.42, "end": 0.71 }, { "word": "tag", "start": 0.74, "end": 1.05 } ] }
 ```
 
 `response_format=text`, `srt` and `vtt` return a **raw body**, not JSON (`text/plain;
@@ -208,17 +212,21 @@ answers with an error, or times out while working, is **not** retried: that woul
 
 **`/api/stt`** (the web UI's route) takes `provider`, `audio` and `language`, and `prompt`, which it
 passes on as `initial_prompt` like `/v1` does, only when it is not empty (Whisper reads even an empty
-string as a prompt). The answer is normalised to `text`, `segments`, `language` and `duration`.
+string as a prompt), and `transcript_mode` (Cohere Transcribe 2's `verbatim` or `clean`), passed on
+as it is when it is not empty. The answer is normalised to `text`, `segments`, `language` and
+`duration`, plus `words` when the provider timed them.
 
-**Cohere-ASR and Granite-ASR** (`cohere-asr`, `granite-asr`) have no timestamps of their own. Each
-service cuts a recording in its pauses into pieces of at most `COHERE_ASR_CHUNK_S` /
-`GRANITE_ASR_CHUNK_S` seconds (30 by default) and each piece is one segment, so `srt`, `vtt` and
-`verbose_json` from them are as precise as those pieces, not word-level. Only what a voice activity
-detector calls speech reaches the model: a file of silence or noise comes back with empty text and a
-warning. Their own `/transcribe` answer adds `speech_seconds`, `chunks`, `truncated` and `warnings`,
-and on Granite `keywords` (how many were applied); Granite takes up to 2000 keywords in a `keywords`
-form field or in `initial_prompt`, and answers **422** for more, or for one longer than 100
-characters.
+**Cohere-ASR and Granite-ASR** (`cohere-asr`, `granite-asr`) cut a recording in its pauses into
+pieces of at most `COHERE_ASR_CHUNK_S` / `GRANITE_ASR_CHUNK_S` seconds (30 by default) and each piece
+is one segment, so `srt` and `vtt` from them are as precise as those pieces. Granite has no
+timestamps of its own. Cohere Transcribe 2 (Cohere-ASR's default model) times every word itself:
+its answer has `words`, and `verbose_json` too with `timestamp_granularities[]=word`; Cohere
+Transcribe 03-2026 has none. Only what a voice activity detector calls speech reaches the model: a
+file of silence or noise comes back with empty text and a warning. Their own `/transcribe` answer
+adds `speech_seconds`, `chunks`, `truncated` and `warnings`, on Cohere `transcript_mode` (and takes a
+`transcript_mode` field, **422** for a value other than `verbatim` or `clean`), and on Granite
+`keywords` (how many were applied); Granite takes up to 2000 keywords in a `keywords` form field or
+in `initial_prompt`, and answers **422** for more, or for one longer than 100 characters.
 
 **vLLM-ASR** (`vllm-asr`) answers the same way, for the model `VLLM_ASR_MODEL` names: pieces of at
 most `VLLM_ASR_CHUNK_S` (28) seconds, one segment each, sent to the engine all at once so vLLM
@@ -288,7 +296,7 @@ gets **503** with `Retry-After: 2` and `error.code: "server_busy"`. `wav` and 24
 
 The ids are deliberately the classic OpenAI ones. Advertising `whisper-1` makes *ignoring* `stream`
 and *honouring* `timestamp_granularities` both spec-legal, which matches this project's actual
-capabilities.
+capabilities (`word` where the provider times words, Cohere-ASR with Transcribe 2).
 
 ---
 
@@ -370,12 +378,14 @@ it affects API callers that omit the field.
 
 **Unsupported languages are refused, not guessed.** `stt-service` answers 400 for an unknown
 language code, Canary, Cohere-ASR, Granite-ASR and vLLM-ASR answer 422 for a language their model
-cannot decode (Canary used to decode everything as German), and Qwen3-TTS answers 400. Canary,
-Cohere-ASR and Granite-ASR identify no language: `auto` and no language mean their
-`*_DEFAULT_LANGUAGE` (`de`), and Cohere-ASR and Granite-ASR say so in `warnings` when `auto` was
-sent. vLLM-ASR does the same unless its model identifies languages (Qwen3-ASR): there an explicit
-`auto` is passed on to the model, which answers in the language it hears (`language` is then `null`
-in the answer), and no language still means `VLLM_ASR_DEFAULT_LANGUAGE`.
+cannot decode (Canary used to decode everything as German), and Qwen3-TTS answers 400. Canary and
+Granite-ASR identify no language: `auto` and no language mean their `*_DEFAULT_LANGUAGE` (`de`), and
+Granite-ASR says so in `warnings` when `auto` was sent. Cohere-ASR with Cohere Transcribe 2 (its
+default model) passes an explicit `auto` on to the model, which transcribes the language it hears
+without reporting which (`language` is then `null` in the answer); with 03-2026 it behaves like
+Granite-ASR. vLLM-ASR does the same unless its model identifies languages (Qwen3-ASR): there an
+explicit `auto` is passed on to the model, which answers in the language it hears (`language` is
+then `null` in the answer). No language still means the `*_DEFAULT_LANGUAGE` everywhere.
 
 **TTS defaults to German.** A request that names no language (or `auto`, in any capitalisation) is
 spoken in `PIPER_DEFAULT_LANGUAGE` (`de`) after Piper has guessed German versus English from the
@@ -407,7 +417,7 @@ the truth in a machine-readable `language_detect` field:
 | `whisper-cpp` | yes (via `language=auto`) |
 | `parakeet` | **no** — route exists, always returns null |
 | `canary` | **no** — no language identification at all |
-| `cohere-asr` | **no** — the language is part of the model's prompt |
+| `cohere-asr` | yes with Cohere Transcribe 2 (the default; via `language=auto`, the language is not reported back); **no** with 03-2026, where the language is part of the model's prompt. The service's `/status` sets it |
 | `granite-asr` | **no** — the 2b is told the language, the 470m TurboCTC only reports it |
 | `vllm-asr` | **no** in the registry — with `Qwen/Qwen3-ASR-1.7B` an explicit `auto` is identified by the model, but the language is not reported back |
 
@@ -427,9 +437,10 @@ seconds), and after a first answer it keeps the last one. The `granite-asr` entr
 way: six languages with `granite-speech-5.0-2b`, seven (Italian added) with the 470m TurboCTC, and
 `de`, `en`, `fr`, `ja`, `pt`, `es` while the service cannot be asked. So does `vllm-asr`, whose
 languages are those of `VLLM_ASR_MODEL` (Granite's six, Cohere's 14, Qwen3-ASR's 28, the German
-Whisper's one), shown as "vLLM (<model>, <languages>)". Cohere-ASR's 14 languages do not depend on
-a setting and are not asked for. An entry you replace through `PROVIDER_REGISTRY_JSON`
-is left as you wrote it.
+Whisper's one), shown as "vLLM (<model>, <languages>)". And so does `cohere-asr`, shown as "Cohere
+Transcribe (<model>, 14 languages)", whose `/status` also says whether its model detects the
+language: "Auto-Detect" leads the list and `language_detect` is `true` with Transcribe 2, neither
+with 03-2026. An entry you replace through `PROVIDER_REGISTRY_JSON` is left as you wrote it.
 
 `GET /health` on the gateway is liveness only (the Docker healthcheck).
 
@@ -644,8 +655,9 @@ that record out of its files.
 Deliberately, because no mainstream client exercises them — the research checked
 openai-python, openai-node, LangChain, Home Assistant and Open WebUI:
 
-`timestamp_granularities`, `POST /v1/audio/translations`, `opus`/`aac`/`flac` speech output,
-`stream=true`, `stream_format=sse`, diarization, and token `usage` accounting.
+`timestamp_granularities[]=word` on providers that do not time words (all but Cohere-ASR with
+Transcribe 2), `POST /v1/audio/translations`, `opus`/`aac`/`flac` speech output, `stream=true`,
+`stream_format=sse`, diarization, and token `usage` accounting.
 
 The `/api/*` surface still offers **segment timestamps** (`/api/stt`) and **streaming TTS**
 (`/api/tts` against a provider declaring `tts_stream`) if you need them today.

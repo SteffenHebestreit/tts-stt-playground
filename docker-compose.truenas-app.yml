@@ -545,9 +545,10 @@ services:
               capabilities: [gpu]
     networks: [tts-stt-network]
 
-  # Cohere Transcribe (Apache-2.0): 2B, 14 languages including German, no language
-  # detection (the language comes from the request or COHERE_ASR_DEFAULT_LANGUAGE).
-  # ~4.2 GB of VRAM while loaded; unloads after ASR_MODEL_TTL idle seconds.
+  # Cohere Transcribe 2 (Apache-2.0): 2B or the 450M Nano, 14 languages including
+  # German, word timestamps, `auto` detects the language (without naming it); or
+  # Transcribe 03-2026 (no detection, no word timestamps). Weights in VRAM while
+  # loaded: ~4.3 GB (2B), ~0.9 GB (Nano); unloads after ASR_MODEL_TTL idle seconds.
   cohere-asr-service:
     profiles: ["cohere-asr"]
     image: ${IMAGE_REGISTRY:-ghcr.io/steffenhebestreit}/tts-stt-cohere-asr:${IMAGE_TAG:-0.2.0}
@@ -555,14 +556,19 @@ services:
     environment:
       NVIDIA_VISIBLE_DEVICES: ${GPU_DEVICE_ID:-0}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
-      # The official repository is gated; the default is an ungated mirror pinned to
-      # one commit, whose weights must match the official SHA-256 before they load.
-      COHERE_ASR_MODEL: ${COHERE_ASR_MODEL:-evewashere/cohere-transcribe-03-2026-ungated}
+      # CohereLabs/cohere-transcribe-2.0 | CohereLabs/cohere-transcribe-2.0-nano |
+      # evewashere/cohere-transcribe-03-2026-ungated (03-2026's official repository is
+      # gated; the mirror's weights must match the official SHA-256 before they load).
+      # Each is pinned to one commit.
+      COHERE_ASR_MODEL: ${COHERE_ASR_MODEL:-CohereLabs/cohere-transcribe-2.0}
       COHERE_ASR_REVISION: ${COHERE_ASR_REVISION:-}
       COHERE_ASR_SHA256: ${COHERE_ASR_SHA256:-}
       # Only for COHERE_ASR_MODEL=CohereLabs/cohere-transcribe-03-2026.
       HF_TOKEN: ${HF_TOKEN:-}
       COHERE_ASR_DEFAULT_LANGUAGE: ${COHERE_ASR_DEFAULT_LANGUAGE:-de}
+      # Transcribe 2 only: verbatim | clean, and word times 10ms | 80ms | off.
+      COHERE_ASR_TRANSCRIPT_MODE: ${COHERE_ASR_TRANSCRIPT_MODE:-verbatim}
+      COHERE_ASR_WORD_TIMESTAMPS: ${COHERE_ASR_WORD_TIMESTAMPS:-10ms}
       COHERE_ASR_CHUNK_S: ${COHERE_ASR_CHUNK_S:-30}
       COHERE_ASR_BATCH_SIZE: ${COHERE_ASR_BATCH_SIZE:-4}
       COHERE_ASR_MAX_NEW_TOKENS: ${COHERE_ASR_MAX_NEW_TOKENS:-}

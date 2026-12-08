@@ -4,11 +4,15 @@
 # downloads once. torch is installed separately in the Dockerfile (CUDA 12.8 wheels).
 
 # Native model classes, no trust_remote_code: CohereAsrForConditionalGeneration (5.4+),
+# CohereAsrV2ForConditionalGeneration (5.27+, Cohere Transcribe 2 and 2 Nano),
 # GraniteSpeechForConditionalGeneration and GraniteSpeech5ForCTC (5.16+, the
 # 470m-turboctc). Pinned exactly: the model code lives in transformers itself, so a
 # release can change what the services transcribe. Move it on purpose (Dependabot
 # proposes it) and re-run benchmarks/run_german_eval.py before merging.
-transformers==5.20.2
+# Since 5.26 from_pretrained() swaps layers for kernels it downloads from the Hub
+# unless told not to; both apps pass use_kernels=False (and the images set
+# USE_HUB_KERNELS=NO).
+transformers==5.27.0
 # Silero VAD for the pause-based chunking and the non-speech gate (transformers_asr.py).
 # 6.x ships its model inside the wheel (nothing is downloaded at run time) and needs
 # only torch.

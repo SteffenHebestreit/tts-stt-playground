@@ -44,7 +44,9 @@ _READ_CHUNK = 1024 * 1024
 # streaming "is not supported for the whisper-1 model and will be ignored", and
 # the guide scopes `timestamp_granularities[]` to `whisper-1`. Advertising it
 # makes ignoring `stream` and honouring granularities both spec-legal, which is
-# exactly this project's capability profile.
+# exactly this project's capability profile. `word` granularity is honoured where
+# the backend times words (cohere-asr with Cohere Transcribe 2); elsewhere
+# verbose_json has segments only.
 STT_MODEL_ID = "whisper-1"
 TTS_MODEL_ID = "tts-1"
 
@@ -537,18 +539,42 @@ def render_vtt(segments: list[dict]) -> str:
     return "WEBVTT\n\n" + "\n".join(cues)
 
 
+def extract_words(payload: dict) -> Optional[list[dict]]:
+    """The spec's `TranscriptionWord` list from a backend that times words, else None.
+
+    Only cohere-asr does (Cohere Transcribe 2: `words`, each `word`, `start`, `end`
+    in seconds); a word without text or a time that is not a number is left out.
+    """
+    raw = payload.get("words")
+    if not isinstance(raw, list):
+        return None
+    words = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        word = str(entry.get("word") or "").strip()
+        start = _number(entry.get("start"), math.nan)
+        end = _number(entry.get("end"), math.nan)
+        if word and not math.isnan(start) and not math.isnan(end):
+            words.append({"word": word, "start": start, "end": max(start, end)})
+    return words
+
+
 def build_verbose_json(payload: dict, text: str, segments: list[dict],
-                       duration: Optional[float], language: str, temperature: float) -> dict:
+                       duration: Optional[float], language: str, temperature: float,
+                       words: Optional[list[dict]] = None) -> dict:
     """The spec's CreateTranscriptionResponseVerboseJson.
 
     `TranscriptionSegment` requires `tokens`, `seek`, `compression_ratio` and the
     probabilities, and openai-python validates them. Where a backend cannot
     measure one it is filled with a neutral value (`tokens: []`,
     `compression_ratio: 0`) rather than left out, which would fail the parse.
+    *words* (`timestamp_granularities[]=word` and a backend that times words) adds
+    the spec's `words`; segments are always there.
     """
     if duration is None:
         duration = segments[-1]["end"] if segments else 0.0
-    return {
+    body = {
         "task": "transcribe",
         "language": str(payload.get("language") or language or ""),
         "duration": duration,
@@ -569,6 +595,9 @@ def build_verbose_json(payload: dict, text: str, segments: list[dict],
             for index, seg in enumerate(segments)
         ],
     }
+    if words is not None:
+        body["words"] = words
+    return body
 
 
 async def _read_capped(file: UploadFile, limit: int) -> Optional[bytes]:
@@ -774,6 +803,13 @@ def build_router(
 
         duration = _number(payload.get("duration"), 0.0) or None
         segments = extract_segments(payload, text, duration)
+        # timestamp_granularities[] (openai-python's name; the bare name too) is read
+        # from the form FastAPI has already parsed: "word" adds `words` to
+        # verbose_json when the backend timed them (cohere-asr with Transcribe 2).
+        form = await request.form()
+        granularities = {str(value).strip().lower()
+                         for key in ("timestamp_granularities[]", "timestamp_granularities")
+                         for value in form.getlist(key) if isinstance(value, str)}
         if not text:
             text = " ".join(seg["text"] for seg in segments).strip()
         if fmt == "srt":
@@ -782,8 +818,9 @@ def build_router(
         if fmt == "vtt":
             return PlainTextResponse(
                 render_vtt(segments), media_type="text/plain; charset=utf-8", headers=headers)
+        words = extract_words(payload) if "word" in granularities else None
         return JSONResponse(
-            build_verbose_json(payload, text, segments, duration, lang, temperature),
+            build_verbose_json(payload, text, segments, duration, lang, temperature, words),
             headers=headers)
 
     # ---------------------------------------------------------------- TTS ---
