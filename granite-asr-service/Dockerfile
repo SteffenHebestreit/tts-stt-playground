@@ -52,6 +52,12 @@ RUN pip3 install --no-cache-dir "torch==${TORCH_VERSION}" "torchaudio==${TORCHAU
         --index-url https://download.pytorch.org/whl/cu128 && \
     python3 -c "import sys, torch; cuda = torch.version.cuda; archs = torch._C._cuda_getArchFlags().split(); print('torch', torch.__version__, 'built for CUDA', cuda, 'kernels for', ' '.join(archs)); sys.exit(0 if cuda == '12.8' and 'sm_120' in archs else 'FATAL: this torch build is not CUDA 12.8 with sm_120 (Blackwell, RTX 50 series) kernels; set TORCH_VERSION/TORCHAUDIO_VERSION to a release that has a cu128 wheel')"
 
+# transformers 5.26 and later swap model layers for compiled kernels downloaded from
+# the Hugging Face Hub when a model loads, unless told not to. Both apps pass
+# use_kernels=False; this switches the Hub kernels off for anything else in the image
+# too, so no code is fetched at run time and a model runs the same on every start.
+ENV USE_HUB_KERNELS=NO
+
 # Application dependencies. torch and torchaudio are HELD by a constraint file: a
 # transformers or silero-vad release that wants another torch fails the resolver right
 # here, instead of downloading a different, non-cu128 torch and failing only at the

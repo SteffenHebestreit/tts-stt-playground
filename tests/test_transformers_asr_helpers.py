@@ -389,6 +389,53 @@ def test_generated_lengths_count_new_tokens_up_to_the_end_or_padding():
     assert cs.generated_lengths(rows, 10, pad_token_id=2, eos_token_id=3) == [2, 5]
 
 
+def test_transcribe_2_is_the_default_and_both_sizes_are_pinned_without_a_default_digest():
+    assert cs.DEFAULT_MODEL == "CohereLabs/cohere-transcribe-2.0"
+    assert cs.default_revision(cs.TRANSCRIBE_2) == "48365bd792a8542f8a833ee468c261106a9dc80d"
+    assert cs.default_revision(cs.TRANSCRIBE_2_NANO) == "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8"
+    for model in (cs.TRANSCRIBE_2, cs.TRANSCRIBE_2_NANO):
+        assert cs.known_family(model) == cs.FAMILY_V2 and cs.default_sha256(model) is None
+    assert cs.known_family(cs.MIRROR_MODEL) == cs.known_family(cs.OFFICIAL_MODEL) == cs.FAMILY_V1
+    assert cs.known_family("someone/fine-tune") is None
+    assert set(cs.OFFERED_MODELS) <= set(cs.KNOWN_MODELS)
+
+
+def test_the_generation_comes_from_the_config_model_type():
+    assert cs.family_for("cohere_asr_v2") == cs.FAMILY_V2
+    assert cs.family_for(" cohere_asr ") == cs.FAMILY_V1
+    for other in ("whisper", "", None):
+        with pytest.raises(ValueError, match="not a Cohere Transcribe checkpoint"):
+            cs.family_for(other)
+
+
+def test_rows_by_audio_orders_each_audios_chunks():
+    assert cs.rows_by_audio([(0, None), (1, None)]) == {0: [0], 1: [1]}
+    assert cs.rows_by_audio([(0, 1), (1, None), (0, 0)]) == {0: [2, 0], 1: [1]}
+    assert cs.rows_by_audio([]) == {}
+
+
+def test_timed_words_shift_by_the_chunk_start_and_skip_what_has_no_time():
+    aligned = {"chunks": [
+        {"text": " Guten", "timestamp": (0.12, 0.48)},
+        {"text": "Tag.", "timestamp": (0.5, 0.9004)},
+        {"text": "", "timestamp": (1.0, 1.2)},
+        {"text": "kaputt", "timestamp": (float("nan"), 1.3)},
+        {"text": "halb", "timestamp": (1.4,)},
+        {"text": "rückwärts", "timestamp": (2.0, 1.9)},
+    ]}
+    assert cs.timed_words(aligned, 10.0) == [
+        {"word": "Guten", "start": 10.12, "end": 10.48},
+        {"word": "Tag.", "start": 10.5, "end": 10.9},
+        {"word": "rückwärts", "start": 12.0, "end": 12.0},
+    ]
+    assert cs.timed_words({}, 0.0) == [] and cs.timed_words({"chunks": None}, 0.0) == []
+
+
+def test_short_chunks_counts_what_is_too_short_for_language_detection():
+    assert cs.short_chunks([1.0, 3.99, 4.0, 29.5]) == 2
+    assert cs.short_chunks([]) == 0
+
+
 # --- Granite specifics -----------------------------------------------------------------------------
 
 

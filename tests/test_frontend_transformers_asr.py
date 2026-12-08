@@ -1,12 +1,15 @@
 """The gateway's side of cohere-asr and granite-asr.
 
-* Each provider exists only behind its flag, as an stt-form-v1 engine without
-  language detection, with German preselected and no "auto" entry.
-* Granite's language list follows the checkpoint its service runs (the 2b has six
-  languages, the 470m TurboCTC seven): the service's /status replaces the built-in
-  list, exactly as for Canary.
+* Each provider exists only behind its flag, as an stt-form-v1 engine with German
+  preselected. Granite has no language detection and no "auto" entry; Cohere
+  Transcribe 2 (the default checkpoint) detects, 03-2026 does not.
+* Both language lists follow the checkpoint the service runs (Granite's 2b has six
+  languages, the 470m TurboCTC seven; Cohere's /status says whether "auto" is
+  detected): the service's /status replaces the built-in list, exactly as for Canary.
 * /api/stt passes `prompt` on as `initial_prompt`, the name the stt-form-v1 services
-  read (Granite's keyword list), and only when it says something.
+  read (Granite's keyword list), and only when it says something; `transcript_mode`
+  as it is; and Cohere Transcribe 2's `words` back. /v1 verbose_json has them with
+  `timestamp_granularities[]=word`.
 * The Settings page offers both engines.
 """
 
@@ -59,13 +62,17 @@ def test_both_providers_are_offered_only_behind_their_flags(monkeypatch):
         entry = on["providers"][provider_id]
         assert entry["kind"] == "stt" and entry["internal_url"] == url
         assert entry["contracts"] == {"transcribe": "stt-form-v1"}
-        assert entry["language_detect"] is False
         assert entry["capabilities"] == ["transcribe", "segments", "model_unload"]
-        languages = [item["value"] for item in entry["settings"]["languages"]]
-        assert languages[0] == "de" and entry["settings"]["defaults"]["language"] == "de"
-        assert "auto" not in languages, "neither model detects the language"
+        assert entry["settings"]["defaults"]["language"] == "de"
         assert entry["ui"]["selectable_as_stt"] is True
-    assert len(on["providers"]["cohere-asr"]["settings"]["languages"]) == 14
+    granite = on["providers"]["granite-asr"]
+    languages = [item["value"] for item in granite["settings"]["languages"]]
+    assert granite["language_detect"] is False and languages[0] == "de"
+    assert "auto" not in languages, "neither Granite model detects the language"
+    cohere = on["providers"]["cohere-asr"]
+    languages = [item["value"] for item in cohere["settings"]["languages"]]
+    assert cohere["language_detect"] is True, "Cohere Transcribe 2, the default, detects the language"
+    assert languages[:2] == ["auto", "de"] and len(languages) == 15
     assert on["ui"]["enable_cohere_asr"] is True and on["ui"]["enable_granite_asr"] is True
 
 
@@ -149,17 +156,68 @@ def test_an_unreachable_granite_keeps_the_built_in_list_and_is_not_asked_on_ever
     assert granite.languages() == ["de", "en"] and granite.asked == 2
 
 
-def test_cohere_is_not_asked_for_its_languages(monkeypatch):
-    calls = []
+def _cohere_status(detects: bool, model="CohereLabs/cohere-transcribe-2.0", default="de"):
+    languages = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
+    return {**_status(languages, default=default, model=model), "language_detection": detects}
 
+
+def _cohere_gateway(monkeypatch, status):
     def handler(method, url, kwargs):
-        calls.append(url)
+        if url == "http://cohere-asr-service:5009/status":
+            return status
         return {"status": "ok"}
 
     _, _, client = _gateway(monkeypatch, handler, {"ENABLE_COHERE_ASR": "true"})
-    client.get("/")
-    client.get("/providers")
-    assert not [url for url in calls if url.endswith("/status")], "its 14 languages do not depend on a setting"
+    return client
+
+
+def test_cohere_transcribe_2_offers_auto_detect_and_is_named_in_the_selector(monkeypatch):
+    client = _cohere_gateway(monkeypatch, _cohere_status(True, model="CohereLabs/cohere-transcribe-2.0-nano"))
+    entry = _registry(client)["providers"]["cohere-asr"]
+    languages = [item["value"] for item in entry["settings"]["languages"]]
+    assert languages[:2] == ["auto", "de"] and len(languages) == 15
+    assert entry["language_detect"] is True and entry["settings"]["defaults"]["language"] == "de"
+    assert entry["display_name"] == "Cohere Transcribe (cohere-transcribe-2.0-nano, 14 languages)"
+
+
+def test_cohere_03_2026_offers_no_auto_detect(monkeypatch):
+    client = _cohere_gateway(monkeypatch, _cohere_status(False, model="evewashere/cohere-transcribe-03-2026-ungated",
+                                                         default="fr"))
+    entry = _registry(client, "/")["providers"]["cohere-asr"]
+    languages = [item["value"] for item in entry["settings"]["languages"]]
+    assert "auto" not in languages and languages[0] == "fr" and len(languages) == 14
+    assert entry["language_detect"] is False
+
+
+def test_granite_never_gets_auto_detect_from_its_status(monkeypatch):
+    """language_detection is read for the providers that report it on purpose, not for every one."""
+    granite = _Granite(monkeypatch, {**_status(["de", "en"]), "language_detection": True})
+    assert granite.languages() == ["de", "en"] and granite.entry()["language_detect"] is False
+
+
+@pytest.mark.parametrize("model, detects", [("CohereLabs/cohere-transcribe-2.0", True),
+                                            ("evewashere/cohere-transcribe-03-2026-ungated", False)])
+def test_the_real_cohere_status_is_what_the_gateway_understands(monkeypatch, model, detects):
+    """The service's own /status, after a load (so it knows its checkpoint), read by the gateway."""
+    import asyncio
+    import hashlib
+
+    from transformers_asr_loader import WEIGHTS, load_app
+
+    service = load_app("cohere", monkeypatch, COHERE_ASR_MODEL=model,
+                       COHERE_ASR_SHA256=hashlib.sha256(WEIGHTS).hexdigest())
+
+    async def fetch():
+        transport = httpx.ASGITransport(app=service.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://cohere.test") as c:
+            return (await c.get("/status")).json()
+
+    reported = asyncio.run(fetch())
+    assert reported["language_detection"] is detects
+    entry = _registry(_cohere_gateway(monkeypatch, reported))["providers"]["cohere-asr"]
+    languages = [item["value"] for item in entry["settings"]["languages"]]
+    assert entry["language_detect"] is detects and ("auto" in languages) is detects
+    assert sorted(code for code in languages if code != "auto") == reported["supported_languages"]
 
 
 def test_canary_and_granite_are_discovered_side_by_side(monkeypatch):
@@ -218,6 +276,56 @@ def test_api_stt_reaches_the_service_with_the_language_and_normalises_the_answer
                         "language": "de", "duration": 1.5}
     method, url, kwargs = stub.calls[-1]
     assert url.endswith("/transcribe") and kwargs["data"] == {"language": "de"}
+
+
+def test_api_stt_passes_the_transcript_mode_on_and_returns_the_words(monkeypatch):
+    def handler(method, url, kwargs):
+        return {"text": "Guten Tag.", "segments": [{"start": 0.3, "end": 1.2, "text": "Guten Tag."}],
+                "language": None, "duration": 1.5, "transcript_mode": "clean",
+                "words": [{"word": "Guten", "start": 0.31, "end": 0.62}, {"word": "Tag.", "start": 0.7, "end": 1.18},
+                          {"word": "", "start": 1.2, "end": 1.3}, {"word": "kaputt", "start": "n/a", "end": 1.4},
+                          "not a word"]}
+
+    _, stub, client = _gateway(monkeypatch, handler, BOTH)
+    r = client.post("/api/stt", data={"provider": "cohere-asr", "language": "auto", "transcript_mode": " clean "},
+                    files={"audio": ("a.wav", wav_bytes(), "audio/wav")})
+    assert r.status_code == 200
+    assert stub.calls[-1][2]["data"] == {"language": "auto", "transcript_mode": "clean"}
+    body = r.json()
+    assert body["language"] is None
+    assert body["words"] == [{"word": "Guten", "start": 0.31, "end": 0.62}, {"word": "Tag.", "start": 0.7, "end": 1.18}]
+
+
+def test_no_transcript_mode_is_sent_when_none_was_chosen(monkeypatch):
+    _, stub, client = _gateway(monkeypatch, lambda m, u, k: {"text": "x"}, BOTH)
+    client.post("/api/stt", data={"provider": "cohere-asr", "language": "de", "transcript_mode": "  "},
+                files={"audio": ("a.wav", wav_bytes(), "audio/wav")})
+    assert stub.calls[-1][2]["data"] == {"language": "de"}
+
+
+def _cohere_answer(method, url, kwargs):
+    return {"text": "Guten Tag.", "segments": [{"start": 0.3, "end": 1.2, "text": "Guten Tag."}],
+            "language": "de", "duration": 1.5,
+            "words": [{"word": "Guten", "start": 0.31, "end": 0.62}, {"word": "Tag.", "start": 0.7, "end": 1.18}]}
+
+
+@pytest.mark.parametrize("field", ["timestamp_granularities[]", "timestamp_granularities"])
+def test_v1_verbose_json_has_the_words_when_word_granularity_is_asked_for(monkeypatch, field):
+    _, _, client = _gateway(monkeypatch, _cohere_answer, {**BOTH, "DEFAULT_STT_PROVIDER": "cohere-asr"})
+    r = client.post("/v1/audio/transcriptions",
+                    data={"model": "whisper-1", "response_format": "verbose_json", field: ["word", "segment"]},
+                    files={"file": ("a.wav", wav_bytes(), "audio/wav")})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["words"] == [{"word": "Guten", "start": 0.31, "end": 0.62}, {"word": "Tag.", "start": 0.7, "end": 1.18}]
+    assert body["segments"][0]["text"] == "Guten Tag."
+
+
+def test_v1_verbose_json_leaves_the_words_out_unless_asked_for(monkeypatch):
+    _, _, client = _gateway(monkeypatch, _cohere_answer, {**BOTH, "DEFAULT_STT_PROVIDER": "cohere-asr"})
+    r = client.post("/v1/audio/transcriptions", data={"model": "whisper-1", "response_format": "verbose_json"},
+                    files={"file": ("a.wav", wav_bytes(), "audio/wav")})
+    assert r.status_code == 200 and "words" not in r.json()
 
 
 def test_api_stt_passes_a_prompt_on_as_the_initial_prompt(monkeypatch):

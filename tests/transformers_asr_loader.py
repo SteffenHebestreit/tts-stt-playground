@@ -13,7 +13,11 @@ everything heavy:
   test_qwen3_asr_harness's fake Qwen does (a word is a run of constant amplitude, its
   text ``w<level>``), generate token ids for them, and stop at ``max_new_tokens``.
   Cohere's prompt is ten tokens; Granite's speech LLM echoes its prompt and records
-  it; Granite's CTC model returns one row per piece.
+  it; Granite's CTC model returns one row per piece. Cohere Transcribe 2's model
+  also returns "alignment logits" when asked: each word's true start and end in its
+  piece, which its processor's ``align_word_timestamps`` hands back as word times
+  (``Fakes.align_error`` makes it fail, ``Fakes.unaligned_per_row`` leaves the last
+  words of each row untimed).
 * ``huggingface_hub.snapshot_download``: a temporary model directory with a
   config.json (the ``model_type`` of the service's model) and a small
   model.safetensors; the arguments of every call are recorded.
@@ -41,7 +45,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from test_qwen3_asr_harness import FakeLibrosa, fake_soundfile, hear_words
+from test_qwen3_asr_harness import WORD_AMPLITUDE, FakeLibrosa, fake_soundfile, hear_words
 
 REPO = Path(__file__).resolve().parents[1]
 SERVICE_DIRS = {
@@ -53,7 +57,7 @@ LOCAL_MODULES = ("audio_pipeline", "model_lifecycle", "body_limit", "origin_guar
 MANAGED_ENV = (
     "COHERE_ASR_MODEL", "COHERE_ASR_REVISION", "COHERE_ASR_SHA256", "COHERE_ASR_DEFAULT_LANGUAGE",
     "COHERE_ASR_CHUNK_S", "COHERE_ASR_BATCH_SIZE", "COHERE_ASR_MAX_NEW_TOKENS", "COHERE_ASR_VAD",
-    "COHERE_ASR_VAD_THRESHOLD",
+    "COHERE_ASR_VAD_THRESHOLD", "COHERE_ASR_TRANSCRIPT_MODE", "COHERE_ASR_WORD_TIMESTAMPS",
     "GRANITE_ASR_MODEL", "GRANITE_ASR_REVISION", "GRANITE_ASR_SHA256", "GRANITE_ASR_DEFAULT_LANGUAGE",
     "GRANITE_SUPPORTED_LANGUAGES", "GRANITE_ASR_CHUNK_S", "GRANITE_ASR_BATCH_SIZE",
     "GRANITE_ASR_MAX_NEW_TOKENS", "GRANITE_ASR_VAD", "GRANITE_ASR_VAD_THRESHOLD",
@@ -165,6 +169,17 @@ def _word_tokens(samples) -> list[int]:
     return [_WORD_BASE + int(word[1:]) for word in hear_words(np.asarray(samples, dtype=np.float32))]
 
 
+def _word_times(samples) -> list[tuple[float, float]]:
+    """(start, end) in seconds of each word ``hear_words`` hears in *samples*, in the same order."""
+    levels = np.rint(np.abs(np.asarray(samples, dtype=np.float32)) * 32768.0 / WORD_AMPLITUDE).astype(np.int64)
+    if levels.size == 0:
+        return []
+    edges = np.flatnonzero(np.diff(levels)) + 1
+    starts = np.concatenate(([0], edges))
+    ends = np.concatenate((edges, [levels.size]))
+    return [(a / RATE, b / RATE) for a, b in zip(starts, ends) if levels[a] > 0 and b - a >= RATE // 40]
+
+
 class FakeTokenizer:
     pad_token_id = PAD
     eos_token_id = EOS
@@ -198,6 +213,11 @@ class Fakes:
         self.empty_cache_calls: list[bool] = []
         self.generate_gate: threading.Event | None = None
         self.generate_entered = threading.Event()
+        # Transcribe 2's aligner: what it was asked, a failure on demand, and how many of
+        # the last words of each row it leaves untimed.
+        self.align_calls: list[dict] = []
+        self.align_error: Exception | None = None
+        self.unaligned_per_row = 0
 
     def empty_cache(self):
         self.empty_cache_calls.append(self.model_ref is not None and self.model_ref() is None)
@@ -290,6 +310,69 @@ class FakeCohereModel(_FakeModelBase):
         return FakeTensor([r + [PAD] * (width - len(r)) for r in rows])
 
 
+class FakeCohereV2Processor:
+    """Transcribe 2's processor: one row per piece (each is short enough), the language or None in the prompt."""
+
+    PROMPT = [7] * 9
+
+    def __init__(self, fakes):
+        self.fakes = fakes
+        self.tokenizer = FakeTokenizer()
+
+    def __call__(self, *args, **kwargs):
+        raise AssertionError("Transcribe 2 is asked through apply_transcription_request")
+
+    def apply_transcription_request(self, audio, language=None, transcript_mode="verbatim", **kwargs):
+        audio = list(audio)
+        self.fakes.processor_calls.append({"language": language, "transcript_mode": transcript_mode,
+                                           "lengths": [len(a) for a in audio]})
+        return FakeBatch({"input_features": audio, "attention_mask": FakeTensor([[1]] * len(audio)),
+                          "decoder_input_ids": FakeTensor([self.PROMPT] * len(audio)),
+                          "audio_chunk_index": [(index, None) for index in range(len(audio))]})
+
+    def decode(self, sequences, skip_special_tokens=True, audio_chunk_index=None, **kwargs):
+        texts = self.tokenizer.batch_decode(sequences, skip_special_tokens=skip_special_tokens)
+        if audio_chunk_index is not None:
+            assert len(audio_chunk_index) == len(texts), "one (audio, chunk) per row"
+        return texts
+
+    def align_word_timestamps(self, transcriptions, alignment_logits, attention_mask, language=None,
+                              audio_chunk_index=None):
+        self.fakes.align_calls.append({"language": language, "rows": len(transcriptions),
+                                       "boundary_head": alignment_logits.word_boundary_logits is not None})
+        if self.fakes.align_error is not None:
+            raise self.fakes.align_error
+        results = []
+        for text, times in zip(transcriptions, alignment_logits.word_times):
+            words = text.split()
+            timed = max(0, len(words) - self.fakes.unaligned_per_row)
+            chunks = [{"text": word, "timestamp": stamp} for word, stamp in zip(words[:timed], times)]
+            unaligned = [{"text": word, "index": timed + i} for i, word in enumerate(words[timed:])]
+            results.append({"text": text, "chunks": chunks, "unaligned_words": unaligned,
+                            "alignment_error": "unaligned" if unaligned else None})
+        return results
+
+
+class FakeCohereV2Model(_FakeModelBase):
+    def generate(self, input_features, decoder_input_ids, max_new_tokens, return_alignment_logits=False,
+                 return_word_timestamp_logits=False, audio_chunk_index=None, **kwargs):
+        self.fakes._enter_generate(pieces=len(input_features), max_new_tokens=max_new_tokens,
+                                   alignment=return_alignment_logits, ctc=return_word_timestamp_logits)
+        rows = []
+        for audio, prompt in zip(input_features, decoder_input_ids.tolist()):
+            words = _word_tokens(audio)
+            new = words[:max_new_tokens] + ([EOS] if len(words) < max_new_tokens else [])
+            rows.append(prompt + new)
+        width = max(len(r) for r in rows)
+        sequences = FakeTensor([r + [PAD] * (width - len(r)) for r in rows])
+        if not (return_alignment_logits or return_word_timestamp_logits):
+            return sequences
+        logits = SimpleNamespace(word_times=[_word_times(audio) for audio in input_features],
+                                 word_timestamp_logits=[None] * len(rows),
+                                 word_boundary_logits=[None] * len(rows) if return_alignment_logits else None)
+        return SimpleNamespace(sequences=sequences, alignment_logits=logits)
+
+
 class FakeGraniteProcessor:
     """The speech LLM's processor: text prompts and audio; the prompt becomes input_ids."""
 
@@ -341,6 +424,8 @@ def _fake_transformers(fakes: Fakes) -> types.ModuleType:
     module = types.ModuleType("transformers")
     module.CohereAsrProcessor = _class_factory(fakes, FakeCohereProcessor, "processor")
     module.CohereAsrForConditionalGeneration = _class_factory(fakes, FakeCohereModel, "model")
+    module.CohereAsrV2Processor = _class_factory(fakes, FakeCohereV2Processor, "processor")
+    module.CohereAsrV2ForConditionalGeneration = _class_factory(fakes, FakeCohereV2Model, "model")
     module.GraniteSpeechProcessor = _class_factory(fakes, FakeGraniteProcessor, "processor")
     module.GraniteSpeechForConditionalGeneration = _class_factory(fakes, FakeGraniteModel, "model")
     module.GraniteSpeech5Processor = _class_factory(fakes, FakeCtcProcessor, "processor")
@@ -386,7 +471,9 @@ def load_app(service: str, monkeypatch, *, model_type: str | None = None, **env)
     """A fresh copy of the service's app with *env* as its whole configuration (see the module doc)."""
     directory = SERVICE_DIRS[service]
     if model_type is None:
-        model_type = {"cohere": "cohere_asr", "granite": "granite_speech"}[service]
+        model_type = {"cohere": "cohere_asr_v2", "granite": "granite_speech"}[service]
+        if service == "cohere" and "03-2026" in str(env.get("COHERE_ASR_MODEL", "")):
+            model_type = "cohere_asr"
         if service == "granite" and "turboctc" in str(env.get("GRANITE_ASR_MODEL", "")):
             model_type = "granite_speech5_ctc"
     fakes = Fakes(service, _model_dir(model_type), model_type)

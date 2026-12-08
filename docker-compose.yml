@@ -608,9 +608,11 @@ services:
     networks:
       - tts-stt-network
 
-  # Cohere-ASR service (Cohere Transcribe 03-2026, Apache-2.0: 2B, 14 languages incl. German)
+  # Cohere-ASR service (Cohere Transcribe 2, Apache-2.0: 2B or the 450M Nano, 14 languages
+  # incl. German, word timestamps; Transcribe 03-2026 selectable)
   # Opt-in, not part of the `all` profile. Enable it in the browser UI with
-  # ENABLE_COHERE_ASR=true on the frontend. ~4.2 GB of VRAM while resident (bf16).
+  # ENABLE_COHERE_ASR=true on the frontend. Weights in VRAM while resident (bf16):
+  # ~4.3 GB for Transcribe 2, ~0.9 GB for 2 Nano, ~4.1 GB for 03-2026.
   cohere-asr-service:
     profiles: [cohere-asr]
     image: ${IMAGE_REGISTRY:-ghcr.io/steffenhebestreit}/tts-stt-cohere-asr:${IMAGE_TAG:-latest}
@@ -629,20 +631,28 @@ services:
     environment:
       NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
       NVIDIA_DRIVER_CAPABILITIES: ${NVIDIA_DRIVER_CAPABILITIES:-compute,utility}
-      # The official CohereLabs repository is gated (a token is needed); the default
-      # is an ungated mirror pinned to one commit whose weights are checked against
-      # the official SHA-256 before loading (cohere-asr-service/README.md).
-      # Empty REVISION = that commit for the mirror, main for anything else. SHA256:
-      # empty = the official digest for the mirror and no check otherwise; a hex
-      # digest = that one; off = no check.
-      COHERE_ASR_MODEL: ${COHERE_ASR_MODEL:-evewashere/cohere-transcribe-03-2026-ungated}
+      # CohereLabs/cohere-transcribe-2.0 (default) | CohereLabs/cohere-transcribe-2.0-nano
+      # | evewashere/cohere-transcribe-03-2026-ungated (the older model; its official
+      # repository is gated, so the default for it is an ungated mirror whose weights
+      # are checked against the official SHA-256 before loading). Each is pinned to one
+      # commit (cohere-asr-service/README.md). Empty REVISION = that commit, main for
+      # anything else. SHA256: empty = the official digest for the mirror and no check
+      # otherwise; a hex digest = that one; off = no check.
+      COHERE_ASR_MODEL: ${COHERE_ASR_MODEL:-CohereLabs/cohere-transcribe-2.0}
       COHERE_ASR_REVISION: ${COHERE_ASR_REVISION:-}
       COHERE_ASR_SHA256: ${COHERE_ASR_SHA256:-}
       # Only for COHERE_ASR_MODEL=CohereLabs/cohere-transcribe-03-2026 (accept the
       # terms on Hugging Face first). Never logged or shown by the service.
       HF_TOKEN: ${HF_TOKEN:-}
-      # No language detection: `auto` and no language mean this one.
+      # A request without a language is transcribed in this one. `auto` lets
+      # Transcribe 2 detect it (03-2026 cannot and uses this one).
       COHERE_ASR_DEFAULT_LANGUAGE: ${COHERE_ASR_DEFAULT_LANGUAGE:-de}
+      # Transcribe 2 only. verbatim (keeps fillers and repetitions) | clean; a
+      # request's `transcript_mode` field overrides it.
+      COHERE_ASR_TRANSCRIPT_MODE: ${COHERE_ASR_TRANSCRIPT_MODE:-verbatim}
+      # Transcribe 2 only: word times in the answer (`words`). 10ms (the word boundary
+      # head) | 80ms (the CTC head alone) | off.
+      COHERE_ASR_WORD_TIMESTAMPS: ${COHERE_ASR_WORD_TIMESTAMPS:-10ms}
       # Longest piece (5-30 s) a recording is cut into, in its pauses, and pieces per
       # generate() call (bounds the activations; lower it on OOM). Empty
       # MAX_NEW_TOKENS = 20 x COHERE_ASR_CHUNK_S; a piece that reaches it is flagged
