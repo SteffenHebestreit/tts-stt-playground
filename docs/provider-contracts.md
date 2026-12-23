@@ -52,7 +52,7 @@ This repository now exposes a frontend provider registry that describes which se
 | Provider id | Kind | Service | Registered when | Contracts (feature: contract) |
 |---|---|---|---|---|
 | `piper` | tts | `piper-tts-service` | always | `tts: simple-json-tts-v1`, `voice_catalog: voice-catalog-v1`, `managed_voices: custom-voice-library-v1` |
-| `qwen3` | tts | `qwen3-tts-service` | always | `tts: simple-json-tts-v1`, `voice_catalog: speaker-catalog-v1`, `model_catalog`, `model_selection`, `runtime_status`, `saved_voices: saved-voice-library-v1`, `voice_clone`, `voice_design` |
+| `qwen3` | tts | `qwen3-tts-service` | always | `tts: simple-json-tts-v1`, `voice_catalog: speaker-catalog-v1`, `model_catalog`, `model_selection`, `runtime_status`, `saved_voices: saved-voice-library-v1`, `saved_voice_stream: chunked-wav-stream-v1`, `voice_clone`, `voice_design` |
 | `chatterbox` | tts | `chatterbox-tts-service` | `ENABLE_CHATTERBOX_TTS=true` | `tts: simple-json-tts-v1`, `voice_clone: voice-clone-tts-v1`, `tts_stream: chunked-wav-stream-v1` |
 | `magpie` | tts | `magpie-tts-service` | `ENABLE_MAGPIE_TTS=true` | `tts: simple-json-tts-v1`, `voice_catalog: speaker-catalog-v1` |
 | `whisper` | stt | `stt-service` | always | `transcribe: stt-form-v1`, `detect_language: stt-detect-language-v1` (also live transcription over `/ws/stt`) |
@@ -257,6 +257,12 @@ Deletes a managed custom voice for providers that expose user-trained model life
 ### `POST /api/providers/{provider_id}/saved-voices/{voice_id}/tts`
 
 Runs speech synthesis with a saved voice profile. The adapter returns an audio payload and forwards `X-*` response headers.
+
+With the form field `stream=true` the audio is passed on while the backend generates it
+(`chunked-wav-stream-v1`, below), so the first sound does not wait for the last. A backend that does
+not know the field answers with the whole clip, which is played the same way. When the caller
+closes the connection, with or without `stream`, the backend call is cancelled and the generation
+ends: a listener who cut the voice off does not wait for the rest of it.
 
 ### `POST /api/providers/{provider_id}/voice-clone`
 
@@ -539,7 +545,17 @@ model that has no built-in speakers is **409**, not 400.
 
 ### `chunked-wav-stream-v1`
 
-Used by `chatterbox` (`POST /tts-stream`): a WAV header followed by audio generated sentence by
+A WAV header (PCM16 mono, both sizes `0xFFFFFFFF`: the length is not known yet) followed by audio as
+it is generated, in a chunked response. A failure after the first sound breaks the transfer off, so a
+client must treat a broken-off response as an incomplete speech, not as its end.
+
+Used by `qwen3` for a saved voice (`POST /voices/{voice_id}/tts` with `stream=true`): with the CUDA
+graphs in pieces of half a second to two seconds. The stock decoder is slower than speech, so its audio
+comes whole, in the same form.
+Everything that can fail before the first sound is an HTTP error. `X-Time-To-First-Audio` says how long
+it took.
+
+Used by `chatterbox` (`POST /tts-stream`): audio generated sentence by
 sentence, with `CHATTERBOX_CHUNK_GAP_MS` of silence between sentences. Text longer than
 `MAX_TEXT_CHARS` is 413 before any audio is sent; a model that fails to load is an HTTP 500 with a
 detail, not a truncated stream. `POST /tts` and `/clone` use the same chunking and report

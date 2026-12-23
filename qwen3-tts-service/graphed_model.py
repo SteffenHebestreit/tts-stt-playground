@@ -13,6 +13,8 @@ faster-qwen3-tts captures the decode step as CUDA graphs and replays it:
 - ``generate_voice_clone`` / ``generate_custom_voice`` / ``generate_voice_design``
   run through the graphs, one text per run (the 0.3 line has no batching, so a
   list of texts is spoken item by item);
+- ``stream_voice_clone``, which the stock model does not have, hands a text's
+  sound over while it is still being generated;
 - everything else (prompts from a reference clip, the speaker list, the
   checkpoint itself) is the stock model the graphs were built on;
 - the stock model speaks whatever the graphs should not: a text longer than
@@ -28,7 +30,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Optional
+from typing import Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,38 @@ GRAPH_MAX_CHARS = 1000
 # (`ref_audio`, sampling settings the graphs were not captured with) goes to the
 # stock model.
 SHARED_KWARGS = frozenset({"max_new_tokens"})
+
+
+# How long the pieces of a stream are, in codec frames of 80 ms; the last one
+# repeats. A piece costs a decode of the 25 frames before it as well: pieces of 6
+# frames alone took an eighth longer than these (0.6B Base, RTX 4080), and a card
+# that is barely faster than speech has none of that to spare. The first ones are
+# short because nothing is heard before them: the voice begins with a third to
+# half a second of silence, so what is audible comes with the second piece.
+STREAM_PIECES = (6, 6, 8, 10, 13, 17, 24)
+
+
+class PieceLength(int):
+    """A ``chunk_size`` for faster-qwen3-tts that grows with every piece handed over.
+
+    The library takes one number and asks ``gathered >= chunk_size`` after every
+    frame. Python puts that question to the right-hand side when it is a subclass
+    of ``int``, so this answers for the piece under way and moves on to the next
+    length. To anything else it is a plain ``int``, the first length: a library
+    that asked differently would cut even pieces, not wrong ones.
+    """
+
+    def __new__(cls, lengths):
+        self = super().__new__(cls, lengths[0])
+        self._lengths = list(lengths)
+        return self
+
+    def __le__(self, gathered) -> bool:
+        if gathered < self._lengths[0]:
+            return False
+        if len(self._lengths) > 1:
+            self._lengths.pop(0)
+        return True
 
 
 class GraphedModel:
@@ -72,6 +106,11 @@ class GraphedModel:
                 self._fast.warmup()
             except Exception as e:
                 self._give_up(e, "capturing the CUDA graphs")
+
+    @property
+    def one_by_one(self) -> bool:
+        """Whether a list of texts is spoken item by item, so that a batch gains nothing."""
+        return self.broken is None
 
     def _give_up(self, error: Exception, during: str) -> None:
         self.broken = f"{type(error).__name__}: {error}"[:300]
@@ -121,6 +160,39 @@ class GraphedModel:
             return wavs, sr
 
         return self._speak(graphed, stock, texts)
+
+    def stream_voice_clone(self, text: str, language, voice_clone_prompt) -> Iterator[tuple]:
+        """``(audio, sample_rate)`` of one text in pieces of ``STREAM_PIECES``, as they are generated.
+
+        What the graphs should not speak comes from the stock model as one piece.
+        Graphs that fail before their first piece are answered for by the stock
+        model as in ``_speak``. Later than that the beginning has been handed over
+        already and cannot be said again: the error goes to the caller. The text
+        was speakable, so the graphs are given up either way.
+
+        Iterate and close it on one thread: the graphs are held until then.
+        """
+        with self._lock:
+            graph_error = None
+            if self.broken is None and len(text) <= GRAPH_MAX_CHARS:
+                begun = False
+                try:
+                    for audio, sr, _timing in self._fast.generate_voice_clone_streaming(
+                            text=text, language=language or "Auto", voice_clone_prompt=voice_clone_prompt,
+                            chunk_size=PieceLength(STREAM_PIECES)):
+                        begun = True
+                        yield audio, sr
+                    return
+                except Exception as e:
+                    if begun:
+                        self._give_up(e, "streaming")
+                        raise
+                    graph_error = e
+            wavs, sr = self.stock.generate_voice_clone(
+                text=text, language=language, voice_clone_prompt=voice_clone_prompt)
+            if graph_error is not None:
+                self._give_up(graph_error, "generating")
+            yield wavs[0], sr
 
     def generate_custom_voice(self, text, speaker, language=None, instruct=None, **kwargs):
         def stock():

@@ -519,7 +519,7 @@
     "/api/providers/{provider_id}/saved-voices/{voice_id}/tts": {
       "post": {
         "summary": "Provider Saved Voice Tts",
-        "description": "Synthesize speech with a saved voice profile through the frontend adapter.",
+        "description": "Synthesize speech with a saved voice profile through the frontend adapter.\n\nWith the form field `stream`, the audio is passed on while the backend generates\nit. Either way a caller who hangs up ends the backend call, which ends the\ngeneration: the next speech would have to wait for it.",
         "operationId": "provider_saved_voice_tts_api_providers__provider_id__saved_voices__voice_id__tts_post",
         "parameters": [
           {
