@@ -12,11 +12,11 @@
 # Since 5.26 from_pretrained() swaps layers for kernels it downloads from the Hub
 # unless told not to; both apps pass use_kernels=False (and the images set
 # USE_HUB_KERNELS=NO).
-transformers==5.27.0
+transformers==5.27.1
 # Silero VAD for the pause-based chunking and the non-speech gate (transformers_asr.py).
 # 6.x ships its model inside the wheel (nothing is downloaded at run time) and needs
 # only torch.
-silero-vad==6.2.3
+silero-vad==6.3
 fastapi>=0.162.0
 uvicorn[standard]>=0.54.0
 # 0.0.18 fixed a multipart-parsing denial of service reachable by any upload.
