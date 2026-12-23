@@ -12,7 +12,7 @@ Text-to-speech, voice cloning, and saved-voice playback using [Qwen3-TTS](https:
 | POST | `/voice_design` | Generate speech from a text-described voice |
 | GET | `/voices` | List saved voice profiles |
 | POST | `/voices/save` | Save a reusable voice profile |
-| POST | `/voices/{voice_id}/tts` | Speak using a saved voice profile |
+| POST | `/voices/{voice_id}/tts` | Speak using a saved voice profile; with `stream=true` the WAV is sent while it is generated |
 | DELETE | `/voices/{voice_id}` | Delete a saved voice profile |
 | GET | `/models` | List available Qwen3-TTS model variants |
 | POST | `/load_model` | Switch to a different model variant |
@@ -75,6 +75,24 @@ Without `ref_text` the Qwen3-ASR service also finds the best 3 to 10 second
 segment to trim the upload to. In `xvector` mode that service is optional: if it
 is unreachable the voice is saved from the untrimmed upload. If it answers with
 no text at all, the request is rejected (`400`) as a recording without speech.
+
+### Streaming a saved voice
+
+```bash
+curl -N -X POST "http://localhost:5004/voices/my-voice/tts" \
+	-F "text=Guten Morgen. Heute wird es sonnig." -F "stream=true" \
+	| ffplay -nodisp -autoexit -i -
+```
+
+The answer is PCM16 mono with a WAV header that names no length. The CUDA graphs hand over
+half a second of speech at first and up to two seconds later on, so the first sound comes after a
+fraction of the first sentence. The stock decoder is slower than speech: its text is generated whole, as
+without `stream`, instead of falling silent between two sentences. A failure before the first sound is an
+HTTP error, a later one breaks the transfer off.
+
+Closing the connection ends the generation, with or without `stream`. With the CUDA graphs that is at
+the next piece of a stream and at the next sentence of a whole clip; the stock decoder ends after the
+sentences it speaks at once (up to `TTS_MAX_BATCH`). A request that was still queued leaves the queue.
 
 ## Languages
 

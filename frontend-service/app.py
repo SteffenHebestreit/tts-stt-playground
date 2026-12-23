@@ -1495,6 +1495,7 @@ def _build_provider_registry(flags: Mapping[str, Any], defaults: Mapping[str, An
                 "model_selection": "model-selection-v1",
                 "runtime_status": "runtime-status-v1",
                 "saved_voices": "saved-voice-library-v1",
+                "saved_voice_stream": "chunked-wav-stream-v1",
                 "voice_clone": "voice-clone-tts-v1",
                 "voice_design": "voice-design-tts-v1",
             },
@@ -3980,13 +3981,30 @@ async def provider_delete_custom_voice(provider_id: str, voice_id: str = _voice_
 
 @app.post("/api/providers/{provider_id}/saved-voices/{voice_id}/tts")
 async def provider_saved_voice_tts(provider_id: str, request: Request, voice_id: str = _voice_id_param()):
-    """Synthesize speech with a saved voice profile through the frontend adapter."""
+    """Synthesize speech with a saved voice profile through the frontend adapter.
+
+    With the form field `stream`, the audio is passed on while the backend generates
+    it. Either way a caller who hangs up ends the backend call, which ends the
+    generation: the next speech would have to wait for it.
+    """
     provider = _get_provider(provider_id)
     contract = provider.get("contracts", {}).get("saved_voices")
     if contract != "saved-voice-library-v1":
         raise HTTPException(status_code=400, detail=f"Provider {provider_id} does not support saved voices")
 
-    response = await _provider_form_post(provider_id, f"/voices/{voice_id}/tts", request, timeout=600.0)
+    data, files = await _extract_form_payload(request)
+    path = f"/voices/{voice_id}/tts"
+    if str(data.get("stream", "")).strip().lower() in {"1", "true", "yes", "on"}:
+        return await openai_router.unless_client_gone(request, _stream_upstream(
+            "POST",
+            f"{provider['internal_url']}{path}",
+            display_name=provider.get("display_name", provider_id),
+            extra_headers={"X-Provider": provider_id},
+            **_form_kwargs(data, files),
+        ))
+
+    response = await openai_router.unless_client_gone(
+        request, _upstream_call(provider, provider_id, "POST", path, 600.0, **_form_kwargs(data, files)))
     headers = _passthrough_headers(response)
     headers["X-Provider"] = provider_id
     return Response(content=response.content, media_type=response.headers.get("content-type", "audio/wav"), headers=headers)

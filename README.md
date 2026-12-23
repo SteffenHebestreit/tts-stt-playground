@@ -411,7 +411,7 @@ This backend is optional and is only shown in the frontend when `ENABLE_WHISPER_
 | POST | `/clone-with-ref-text` | Clone voice with manual reference transcript |
 | POST | `/voice_design` | Design voice via text description |
 | POST | `/voices/save` | Save a voice profile from reference audio |
-| POST | `/voices/{voice_id}/tts` | Synthesise with a saved voice |
+| POST | `/voices/{voice_id}/tts` | Synthesise with a saved voice (`stream=true`: sent while it is generated) |
 | DELETE | `/voices/{voice_id}` | Delete a saved voice |
 | GET | `/voices` | List saved voice profiles |
 | GET | `/speakers` | List built-in speakers |
