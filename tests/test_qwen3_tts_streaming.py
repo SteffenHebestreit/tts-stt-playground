@@ -649,6 +649,7 @@ def test_under_uvicorn_a_closed_connection_ends_the_generation(svc):
     fast.hold_at = 1
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
+    listener.listen()  # now, not when uvicorn gets to it: Linux refuses a caller who is earlier
     port = listener.getsockname()[1]
     server = uvicorn.Server(uvicorn.Config(
         m.app, lifespan="off", http="h11", ws="none", log_config=None, log_level="warning"))
