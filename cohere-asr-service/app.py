@@ -1,26 +1,33 @@
 """Cohere Transcribe speech-to-text service.
 
-Wraps ``cohere-transcribe-03-2026`` (2B, Apache-2.0, conformer encoder and
-transformer decoder; 14 languages: ar de el en es fr it ja ko nl pl pt vi zh) with
-transformers' own ``CohereAsrForConditionalGeneration``, no remote code. bf16 on a
-CUDA GPU, float32 on the CPU.
+Serves one Cohere Transcribe checkpoint (14 languages: ar de el en es fr it ja ko nl
+pl pt vi zh; Apache-2.0; conformer encoder and transformer decoder) with
+transformers' own classes, no remote code, chosen by ``COHERE_ASR_MODEL``:
 
-* **Weights**: by default from an ungated mirror pinned to one commit and checked
-  against the official SHA-256 before loading (cohere_support.py says why).
-* **Language**: the model has no language identification; the language is part of
-  its decoder prompt. ``auto``/empty means ``COHERE_ASR_DEFAULT_LANGUAGE`` (``de``),
-  and a language it does not know is refused with 422.
-* **Speech gate and chunks**: the model transcribes silence and noise into words, so
-  a voice activity detector decides what it hears (``COHERE_ASR_VAD``), and a long
-  recording is cut in its pauses into pieces of at most ``COHERE_ASR_CHUNK_S``
-  seconds (transformers_asr.py).
-* **Timestamps**: the model has none. Each segment is one chunk, with the chunk's
-  start and end, so ``srt``/``vtt``/``verbose_json`` through the gateway are as
-  precise as the chunks (a sentence or a few, up to 30 s), not word-level.
+* ``CohereLabs/cohere-transcribe-2.0`` (2B, default) or ``-2.0-nano`` (450M),
+  ``CohereAsrV2ForConditionalGeneration``. ``language=auto`` lets the model detect
+  the language (it does not say which: ``language`` is null then); every word comes
+  back with its start and end (``words``, from the model's own timestamp heads,
+  ``COHERE_ASR_WORD_TIMESTAMPS``); ``transcript_mode`` is ``verbatim`` or ``clean``.
+* ``cohere-transcribe-03-2026`` (2B), ``CohereAsrForConditionalGeneration``, by
+  default from an ungated mirror pinned to one commit and checked against the
+  official SHA-256 before loading (cohere_support.py says why). No language
+  identification (``auto`` means ``COHERE_ASR_DEFAULT_LANGUAGE``), no timestamps.
+
+bf16 on a CUDA GPU, float32 on the CPU. No language means
+``COHERE_ASR_DEFAULT_LANGUAGE`` (``de``); a language the model does not know is
+refused with 422.
+
+* **Speech gate and chunks**: a voice activity detector decides what the model hears
+  (``COHERE_ASR_VAD``), and a long recording is cut in its pauses into pieces of at
+  most ``COHERE_ASR_CHUNK_S`` seconds (transformers_asr.py).
+* **Timestamps**: each segment is one chunk, with the chunk's start and end; with
+  Transcribe 2 the words inside carry their own times.
 """
 
 import asyncio
 import gc
+import json
 import logging
 import os
 import shutil
@@ -43,8 +50,10 @@ import uvicorn
 from audio_pipeline import MIB, MULTIPART_SLACK, SAMPLE_RATE, env_number, load_upload
 from body_limit import BodyLimitMiddleware
 from cohere_support import (
-    MAX_CHUNK_S, MIRROR_MODEL, SUPPORTED_LANGUAGES, default_revision, default_sha256,
-    expected_size, generated_lengths,
+    DEFAULT_MODEL, DEFAULT_TRANSCRIPT_MODE, DEFAULT_WORD_TIMESTAMPS, FAMILY_V1, FAMILY_V2, MAX_CHUNK_S,
+    OFFERED_MODELS, SHORT_FOR_DETECTION_S, SUPPORTED_LANGUAGES, TRANSCRIPT_MODES, WORD_TIMESTAMP_MODES,
+    default_revision, default_sha256, expected_size, family_for, generated_lengths, known_family,
+    rows_by_audio, short_chunks, timed_words,
 )
 from model_lifecycle import ModelSlot, RequestGate, ttl_from_env
 from origin_guard import OriginGuardMiddleware, parse_allowed_origins
@@ -60,10 +69,13 @@ from transformers_asr import (
 MAX_UPLOAD_BYTES = int(env_number("MAX_UPLOAD_MB", 200.0, minimum=0.001) * MIB)
 MAX_AUDIO_SECONDS = env_number("MAX_AUDIO_SECONDS", 7200.0, minimum=0.0)  # 0 = unlimited
 
-MODEL_NAME = (os.getenv("COHERE_ASR_MODEL") or "").strip() or MIRROR_MODEL
+MODEL_NAME = (os.getenv("COHERE_ASR_MODEL") or "").strip() or DEFAULT_MODEL
 REVISION = (os.getenv("COHERE_ASR_REVISION") or "").strip() or default_revision(MODEL_NAME)
-# Only for the official, gated repository; huggingface_hub never logs it.
+# Only for the official, gated 03-2026 repository; huggingface_hub never logs it.
 _HF_TOKEN = (os.getenv("HF_TOKEN") or "").strip() or None
+# Transcribe 2 or 03-2026: known before the download for the checkpoints in
+# cohere_support.KNOWN_MODELS, read from config.json at the first load for anything else.
+FAMILY: Optional[str] = known_family(MODEL_NAME)
 
 # A COHERE_ASR_SHA256 that is neither a digest nor "off" stops every load (and says
 # why in /ready and the log) instead of quietly loading unchecked weights.
@@ -81,13 +93,18 @@ DEFAULT_LANGUAGE = default_language_from_env(
 # Length of the pieces a recording is cut into, in its pauses. 30 s is the most the
 # feature extractor takes without splitting a piece itself (cohere_support.MAX_CHUNK_S).
 CHUNK_S = env_number("COHERE_ASR_CHUNK_S", MAX_CHUNK_S, minimum=5.0, maximum=MAX_CHUNK_S)
-# Pieces per generate() call: what bounds the activations on top of the ~4 GB of weights.
+# Pieces per generate() call: what bounds the activations on top of the weights.
 BATCH_SIZE = env_number("COHERE_ASR_BATCH_SIZE", 4, cast=int, minimum=1)
-# The decoder's positions end at 1024, ten of them taken by the prompt.
+# 03-2026's decoder positions end at 1024, ten of them taken by the prompt
+# (Transcribe 2's at 4096).
 MAX_NEW_TOKENS = env_number(
     "COHERE_ASR_MAX_NEW_TOKENS", max_new_tokens_for(CHUNK_S), cast=int, minimum=32, maximum=1000)
 VAD_MODE = env_choice("COHERE_ASR_VAD", "silero", VAD_MODES)
 VAD_THRESHOLD = env_number("COHERE_ASR_VAD_THRESHOLD", 0.5, minimum=0.05, maximum=0.95)
+# Transcribe 2 only: the transcript style when a request names none (verbatim | clean),
+# and how its words are timed (10ms | 80ms | off).
+TRANSCRIPT_MODE = env_choice("COHERE_ASR_TRANSCRIPT_MODE", DEFAULT_TRANSCRIPT_MODE, TRANSCRIPT_MODES)
+WORD_TIMESTAMPS = env_choice("COHERE_ASR_WORD_TIMESTAMPS", DEFAULT_WORD_TIMESTAMPS, WORD_TIMESTAMP_MODES)
 
 _FFMPEG = shutil.which("ffmpeg")
 _speech_gate = SpeechGate(VAD_MODE, threshold=VAD_THRESHOLD)
@@ -101,10 +118,10 @@ _preload_pending = False
 async def _lifespan(_app: FastAPI):
     """Pre-load the model in the background so the first request is fast.
 
-    Background, not before ``yield``: a first start downloads and hashes ~4 GB, and
-    doing that before the server accepts connections leaves the port closed (and
-    /health unreachable) for minutes. /health answers straight away; /ready is 503
-    "loading" until the model is in.
+    Background, not before ``yield``: a first start downloads (and, for the mirror,
+    hashes) ~4 GB, and doing that before the server accepts connections leaves the
+    port closed (and /health unreachable) for minutes. /health answers straight away;
+    /ready is 503 "loading" until the model is in.
     """
     global _preload_pending
     preload = None
@@ -132,7 +149,7 @@ async def _startup_preload():
 
 app = FastAPI(
     title="Cohere-ASR Service",
-    description="Speech-to-Text with Cohere Transcribe (14 languages, no language detection)",
+    description="Speech-to-Text with Cohere Transcribe 2 / 2 Nano / 03-2026 (14 languages)",
     lifespan=_lifespan,
 )
 
@@ -248,6 +265,7 @@ async def _asr(fn, *args, **kwargs):
 class LoadedModel:
     model: object
     processor: object
+    family: str = FAMILY_V1
 
 
 def _model_dir() -> str:
@@ -270,14 +288,18 @@ def _free_cuda_memory() -> None:
             pass
 
 
+def _read_family(model_dir: str) -> str:
+    with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as fh:
+        return family_for(json.load(fh).get("model_type"))
+
+
 def _load_cohere() -> LoadedModel:
     """Fetch, verify and load the model (called by the lifecycle slot)."""
-    global model_loaded, compute_dtype, weights_check, load_seconds
+    global model_loaded, compute_dtype, weights_check, load_seconds, FAMILY
     if _CONFIG_ERROR:
         raise RuntimeError(_CONFIG_ERROR)
     started = time.time()
     logger.info("Loading Cohere Transcribe '%s' (revision %s) on %s...", public_model_name(MODEL_NAME), REVISION, device)
-    from transformers import CohereAsrForConditionalGeneration, CohereAsrProcessor
 
     model_dir = _model_dir()
     if WEIGHTS_SHA256:
@@ -290,12 +312,25 @@ def _load_cohere() -> LoadedModel:
         weights_check = "ok"
         logger.info("model.safetensors matches SHA-256 %s (%.1f s)", WEIGHTS_SHA256, time.time() - hashed)
 
+    # config.json decides, also for a known checkpoint: it is what transformers reads.
+    family = _read_family(model_dir)
+    FAMILY = family
+
     if device == "cuda":
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     else:
         dtype = torch.float32
-    processor = CohereAsrProcessor.from_pretrained(model_dir)
-    model = CohereAsrForConditionalGeneration.from_pretrained(model_dir, dtype=dtype)
+    if family == FAMILY_V2:
+        from transformers import CohereAsrV2ForConditionalGeneration as model_class
+        from transformers import CohereAsrV2Processor as processor_class
+    else:
+        from transformers import CohereAsrForConditionalGeneration as model_class
+        from transformers import CohereAsrProcessor as processor_class
+    processor = processor_class.from_pretrained(model_dir)
+    # use_kernels=False: since 5.26 transformers replaces layers with compiled kernels
+    # it downloads from the Hugging Face Hub at load time unless told not to. Nothing
+    # here runs code that did not come with the image.
+    model = model_class.from_pretrained(model_dir, dtype=dtype, use_kernels=False)
     try:
         model.to(device)
     except BaseException as e:
@@ -318,8 +353,8 @@ def _load_cohere() -> LoadedModel:
     compute_dtype = str(dtype).replace("torch.", "")
     model_loaded = True
     load_seconds = round(time.time() - started, 1)
-    logger.info("Cohere Transcribe loaded on %s (%s) in %.1f s", device, compute_dtype, load_seconds)
-    return LoadedModel(model=model, processor=processor)
+    logger.info("Cohere Transcribe (%s) loaded on %s (%s) in %.1f s", family, device, compute_dtype, load_seconds)
+    return LoadedModel(model=model, processor=processor, family=family)
 
 
 def _release_cohere(loaded: LoadedModel) -> None:
@@ -332,7 +367,8 @@ def _release_cohere(loaded: LoadedModel) -> None:
         logger.warning(f"Could not move Cohere Transcribe off the GPU before unload: {e}")
 
 
-# ~4 GB of bf16 weights: release them when idle so the card can serve other models.
+# ~4.3 GB (2B) or ~0.9 GB (Nano) of bf16 weights: release them when idle so the card can
+# serve other models.
 #   >0 = seconds idle before unloading | 0 = unload immediately | -1 = never
 MODEL_TTL = ttl_from_env(os.getenv, "ASR_MODEL_TTL", "MODEL_TTL", default=300.0)
 _model_slot = ModelSlot(
@@ -374,8 +410,24 @@ def _server_error(exc: Exception, request_id: str) -> HTTPException:
 # --- inference -----------------------------------------------------------------
 
 
-def _run_model(loaded: LoadedModel, pieces: list, language: str) -> list:
-    """generate() over *pieces* in batches of BATCH_SIZE (blocking; runs on a worker thread)."""
+@dataclass
+class _ModelRun:
+    """What the model made of the pieces of one request."""
+
+    family: str
+    outputs: list                            # ChunkText per piece
+    words: Optional[list] = None             # per piece: its timed words (seconds from the piece's start)
+    unaligned: int = 0                       # words the aligner could not time
+    untimed_pieces: int = 0                  # pieces whose alignment failed as a whole
+
+
+# generate() arguments per COHERE_ASR_WORD_TIMESTAMPS: the 10 ms boundary head (which
+# needs the 80 ms CTC head's frames too) or the CTC head alone.
+_TIMING_ARGS = {"10ms": {"return_alignment_logits": True}, "80ms": {"return_word_timestamp_logits": True}}
+
+
+def _run_v1(loaded: LoadedModel, pieces: list, language: str) -> list:
+    """03-2026: generate() over *pieces* in batches of BATCH_SIZE, the language in the prompt."""
     processor, model = loaded.processor, loaded.model
     tokenizer = processor.tokenizer
     outputs: list[ChunkText] = []
@@ -398,7 +450,84 @@ def _run_model(loaded: LoadedModel, pieces: list, language: str) -> list:
     return outputs
 
 
-async def _transcribe_upload(upload: UploadFile, language: Optional[str], initial_prompt: Optional[str]) -> dict:
+def _align_batch(processor, sequences, alignment_logits, attention_mask, language: Optional[str],
+                 chunk_index: list, count: int, run: _ModelRun) -> list:
+    """The timed words of each of the *count* pieces of one batch (``[]`` for each when alignment fails).
+
+    Timing is a part of the answer, not the answer: an aligner that fails on a piece
+    leaves the text as it is and says so in ``warnings``; out of GPU memory is still
+    out of GPU memory.
+    """
+    try:
+        rows = processor.decode(sequences, skip_special_tokens=True)
+        rows = [rows] if isinstance(rows, str) else list(rows)
+        aligned = processor.align_word_timestamps(
+            rows, alignment_logits, attention_mask, language=language, audio_chunk_index=chunk_index)
+        aligned = [aligned] if isinstance(aligned, dict) else list(aligned)
+        if len(aligned) != count:
+            raise RuntimeError(f"alignment returned {len(aligned)} results for {count} pieces")
+    except Exception as e:
+        if is_cuda_oom(e):
+            raise
+        logger.warning("Word timing failed for %d piece(s): %s: %s", count, type(e).__name__, e)
+        run.untimed_pieces += count
+        return [[] for _ in range(count)]
+    run.unaligned += sum(len(item.get("unaligned_words") or []) for item in aligned)
+    return [timed_words(item, 0.0) for item in aligned]
+
+
+def _run_v2(loaded: LoadedModel, pieces: list, language: Optional[str], transcript_mode: str) -> _ModelRun:
+    """Transcribe 2: generate() over *pieces* in batches of BATCH_SIZE, with word times when asked for.
+
+    *language* None lets the model detect it. The timestamp heads run in the same
+    encoder pass as the transcript (``return_alignment_logits`` /
+    ``return_word_timestamp_logits``); ``align_word_timestamps`` then times each word.
+    """
+    processor, model = loaded.processor, loaded.model
+    tokenizer = processor.tokenizer
+    timing = _TIMING_ARGS.get(WORD_TIMESTAMPS, {})
+    run = _ModelRun(family=FAMILY_V2, outputs=[], words=[] if timing else None)
+    for batch in batches(pieces, BATCH_SIZE):
+        inputs = processor.apply_transcription_request(
+            list(batch), language=language, transcript_mode=transcript_mode)
+        # (audio, chunk) per row: a piece is at most 30 s, so one row each; the processor
+        # would cut a longer one into several, which decode() joins again.
+        chunk_index = list(inputs["audio_chunk_index"])
+        inputs = inputs.to(model.device, dtype=model.dtype)
+        prompt_length = int(inputs["decoder_input_ids"].shape[-1])
+        with torch.inference_mode():
+            generated = model.generate(**inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False, **timing)
+        sequences = generated.sequences if timing else generated
+        texts = processor.decode(sequences, skip_special_tokens=True, audio_chunk_index=chunk_index)
+        texts = [texts] if isinstance(texts, str) else list(texts)
+        if len(texts) != len(batch):
+            raise RuntimeError(f"generate() returned {len(texts)} transcripts for {len(batch)} pieces")
+        lengths = generated_lengths(
+            sequences.tolist(), prompt_length, tokenizer.pad_token_id, tokenizer.eos_token_id)
+        piece_rows = rows_by_audio(chunk_index)
+        for index, text in enumerate(texts):
+            capped = any(lengths[row] >= MAX_NEW_TOKENS for row in piece_rows.get(index, []))
+            run.outputs.append(ChunkText(text=(text or "").strip(), capped=capped))
+        if timing:
+            run.words += _align_batch(processor, sequences, generated.alignment_logits, inputs["attention_mask"],
+                                      language, chunk_index, len(batch), run)
+    return run
+
+
+def _run_model(loaded: LoadedModel, pieces: list, language: str, detect: bool = False,
+               transcript_mode: str = DEFAULT_TRANSCRIPT_MODE) -> _ModelRun:
+    """The loaded model over *pieces* (blocking; runs on a worker thread).
+
+    *detect*: the request asked for ``auto``. Transcribe 2 then detects the language
+    itself; 03-2026 cannot and transcribes in *language* (the default).
+    """
+    if loaded.family == FAMILY_V2:
+        return _run_v2(loaded, pieces, None if detect else language, transcript_mode)
+    return _ModelRun(family=FAMILY_V1, outputs=_run_v1(loaded, pieces, language))
+
+
+async def _transcribe_upload(upload: UploadFile, language: Optional[str], initial_prompt: Optional[str],
+                             transcript_mode: Optional[str] = None) -> dict:
     """Full ``stt-form-v1`` response for one uploaded file."""
     started = time.time()
     try:
@@ -406,11 +535,16 @@ async def _transcribe_upload(upload: UploadFile, language: Optional[str], initia
             language, default=DEFAULT_LANGUAGE, supported=SUPPORTED_LANGUAGES, model="Cohere Transcribe")
     except UnsupportedLanguage as e:
         raise HTTPException(status_code=422, detail=str(e))
+    # Only an explicit "auto" asks for detection; no language means the default.
+    detect = is_auto(language) and bool((language or "").strip())
+    mode_field = (transcript_mode or "").strip().lower()
+    if mode_field and mode_field not in TRANSCRIPT_MODES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"transcript_mode '{(transcript_mode or '').strip()[:32]}' is not one of: "
+                   f"{', '.join(TRANSCRIPT_MODES)}.")
+    mode = mode_field or TRANSCRIPT_MODE
     warnings: list[str] = []
-    if is_auto(language) and (language or "").strip():
-        warnings.append(
-            f"Cohere Transcribe cannot detect the language; transcribed as '{resolved}' "
-            f"(COHERE_ASR_DEFAULT_LANGUAGE). Send the language to choose another.")
     if (initial_prompt or "").strip():
         warnings.append("Cohere Transcribe takes no prompt; 'initial_prompt' was ignored.")
 
@@ -418,15 +552,35 @@ async def _transcribe_upload(upload: UploadFile, language: Optional[str], initia
     regions = await asyncio.to_thread(_speech_gate.regions, audio.samples)
     chunks = plan_speech_chunks(audio.samples, regions, max_chunk_s=CHUNK_S)
     logger.info(
-        "Transcribing %s (%.1f MB, %.1f s, language=%s): %d chunks, %.1f s of speech",
-        upload.filename, audio.size / MIB, audio.duration, resolved, len(chunks), speech_seconds(chunks))
+        "Transcribing %s (%.1f MB, %.1f s, language=%s, mode=%s): %d chunks, %.1f s of speech",
+        upload.filename, audio.size / MIB, audio.duration, "auto" if detect else resolved, mode, len(chunks),
+        speech_seconds(chunks))
 
+    run: Optional[_ModelRun] = None
     outputs = []
     if chunks:
         pieces = [audio.samples[c.start:c.end] for c in chunks]
-        outputs = await _asr(_run_model, pieces, resolved)
+        run = await _asr(_run_model, pieces, resolved, detect, mode)
+        outputs = run.outputs
     else:
         warnings.append("No speech was detected in the audio.")
+    # Known after the first load at the latest; None only for an unknown checkpoint
+    # that has not been loaded yet and a file without speech.
+    family = run.family if run else FAMILY
+    detected = detect and family != FAMILY_V1
+    if detect and family == FAMILY_V1:
+        warnings.append(
+            f"Cohere Transcribe 03-2026 cannot detect the language; transcribed as '{resolved}' "
+            f"(COHERE_ASR_DEFAULT_LANGUAGE). Send the language to choose another.")
+    if detected and chunks:
+        short = short_chunks(chunk.end_s - chunk.start_s for chunk in chunks)
+        if short:
+            warnings.append(
+                f"{short} of {len(chunks)} chunk(s) are shorter than {SHORT_FOR_DETECTION_S:g} s, where Cohere "
+                f"Transcribe 2 detects the language less reliably. Send the language if you know it.")
+    if mode_field and family == FAMILY_V1:
+        warnings.append("Cohere Transcribe 03-2026 has no transcript modes; 'transcript_mode' was ignored.")
+
     segments, text, capped = build_segments(chunks, outputs)
     if capped:
         message = (
@@ -436,12 +590,27 @@ async def _transcribe_upload(upload: UploadFile, language: Optional[str], initia
         logger.warning(message)
         warnings.append(message)
 
+    words = None
+    if family == FAMILY_V2 and WORD_TIMESTAMPS != "off":
+        words = []
+        if run is not None and run.words is not None:
+            for chunk, piece_words in zip(chunks, run.words):
+                words += [{**word, "start": round(chunk.start_s + word["start"], 3),
+                           "end": round(chunk.start_s + word["end"], 3)} for word in piece_words]
+            if run.unaligned:
+                warnings.append(f"{run.unaligned} word(s) could not be timed and are not in 'words'.")
+            if run.untimed_pieces:
+                warnings.append(
+                    f"The words of {run.untimed_pieces} chunk(s) could not be timed and are not in 'words'.")
+
     processing_time = time.time() - started
-    logger.info("Transcription complete: %d segments in %.2f s", len(segments), processing_time)
-    return {
+    logger.info("Transcription complete: %d segments, %s words in %.2f s",
+                len(segments), "no" if words is None else len(words), processing_time)
+    body = {
         "text": text,
         "segments": segments,
-        "language": resolved,
+        # Transcribe 2 does not say which language it detected.
+        "language": None if detected else resolved,
         "language_probability": None,
         "duration": audio.duration,
         "speech_seconds": round(speech_seconds(chunks), 3),
@@ -451,7 +620,11 @@ async def _transcribe_upload(upload: UploadFile, language: Optional[str], initia
         "warnings": warnings,
         "task": "transcribe",
         "model": public_model_name(MODEL_NAME),
+        "transcript_mode": mode if family == FAMILY_V2 else None,
     }
+    if words is not None:
+        body["words"] = words
+    return body
 
 
 # --- endpoints -----------------------------------------------------------------
@@ -535,13 +708,21 @@ async def status():
         "active_requests": _model_slot.refs,
         "current_model": public_model_name(MODEL_NAME),
         "revision": REVISION,
+        # transcribe-2 | transcribe-1; null for a checkpoint not in the known list until it has loaded.
+        "model_family": FAMILY,
+        "offered_models": list(OFFERED_MODELS),
         "weights_sha256": WEIGHTS_SHA256,
         "weights_check": weights_check,
         "load_seconds": load_seconds,
         "supported_languages": sorted(SUPPORTED_LANGUAGES),
         "default_language": DEFAULT_LANGUAGE,
-        "language_detection": False,
-        "timestamps": "chunk",
+        # Whether `language=auto` is detected by the model (Transcribe 2; the language
+        # is not reported back) or means default_language (03-2026).
+        "language_detection": FAMILY == FAMILY_V2,
+        "timestamps": "word" if FAMILY == FAMILY_V2 and WORD_TIMESTAMPS != "off" else "chunk",
+        "word_timestamps": WORD_TIMESTAMPS,
+        "transcript_modes": list(TRANSCRIPT_MODES) if FAMILY == FAMILY_V2 else [],
+        "default_transcript_mode": TRANSCRIPT_MODE,
         "vad": _speech_gate.describe(),
         "compute_dtype": compute_dtype,
         "chunk_seconds": CHUNK_S,
@@ -564,19 +745,24 @@ async def transcribe_audio(
     audio: UploadFile = File(...),
     language: Optional[str] = Form(None),
     initial_prompt: Optional[str] = Form(None),
+    transcript_mode: Optional[str] = Form(None),
 ):
     """Transcribe an audio file in the requested (or default) language.
 
     Returns the `stt-form-v1` shape: text, one segment per chunk with its start and
     end, language, duration, plus `speech_seconds` (what the VAD passed on),
-    `chunks`, `truncated` and `warnings`. 422 for a language the model does not know
-    or audio that cannot be decoded, 413 for a file over MAX_UPLOAD_MB or longer
-    than MAX_AUDIO_SECONDS, 503 + Retry-After when the service has no room for it.
+    `chunks`, `truncated` and `warnings`. With Transcribe 2 also `words` (`word`,
+    `start`, `end` in seconds from the start of the file) and `transcript_mode`;
+    `language=auto` lets it detect the language (`language` is null then), and
+    `transcript_mode` is `verbatim` or `clean` (COHERE_ASR_TRANSCRIPT_MODE when not
+    sent). 422 for a language the model does not know, an unknown transcript mode or
+    audio that cannot be decoded, 413 for a file over MAX_UPLOAD_MB or longer than
+    MAX_AUDIO_SECONDS, 503 + Retry-After when the service has no room for it.
     """
     req_id = _request_id()
     try:
         with _gate.admit():
-            return JSONResponse(content=await _transcribe_upload(audio, language, initial_prompt))
+            return JSONResponse(content=await _transcribe_upload(audio, language, initial_prompt, transcript_mode))
     except HTTPException:
         raise
     except Exception as e:

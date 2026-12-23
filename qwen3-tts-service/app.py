@@ -10,6 +10,7 @@ import gc
 import json
 import re
 import shutil
+import struct
 import time
 import asyncio
 import subprocess
@@ -24,14 +25,16 @@ import torch
 import numpy as np
 import soundfile as sf
 import httpx
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
-from fastapi.responses import Response, JSONResponse
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form
+from fastapi.responses import Response, JSONResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 from typing import Optional
 import uvicorn
 
 from body_limit import BodyLimitMiddleware
+from graphed_model import GraphedModel
 from origin_guard import OriginGuardMiddleware, parse_allowed_origins
 
 logging.basicConfig(level=logging.INFO)
@@ -294,6 +297,13 @@ REF_MAX_SECONDS = _number(
 # that means SDPA unless you built your own image.
 ATTN_IMPLEMENTATION = (os.getenv("QWEN3_TTS_ATTN_IMPLEMENTATION") or "auto").strip().lower()
 
+# Decoder (graphed_model.py). `auto` replays the decode step as CUDA graphs
+# (faster-qwen3-tts, which the image ships) on an NVIDIA GPU: 3-5x faster than
+# the stock decoder, which spends its time launching kernels, not running them.
+# `on` tries the graphs on ROCm as well, where they are untested; `off` keeps
+# the stock decoder everywhere.
+CUDA_GRAPHS = (os.getenv("QWEN3_TTS_CUDA_GRAPHS") or "auto").strip().lower()
+
 # Unset or empty means no CORS headers at all (it used to mean "*"); "*" only when
 # it is written down (and logged); otherwise an explicit list. origin_guard.py.
 allowed_origins = parse_allowed_origins(os.getenv("ALLOWED_ORIGINS", ""))
@@ -496,9 +506,12 @@ async def _bounded_wait(acquire, what: str) -> None:
     """Await an asyncio lock/semaphore acquire for at most TTS_QUEUE_TIMEOUT_S, else 503.
 
     On timeout or cancellation nothing is held, so the caller has nothing to give back.
+    Not ``wait_for``: before Python 3.12 it loses a cancellation that arrives while the
+    lock is handed over, and a client who has hung up went on to queue and was spoken to.
     """
     try:
-        await asyncio.wait_for(acquire, timeout=QUEUE_TIMEOUT_S)
+        async with asyncio.timeout(QUEUE_TIMEOUT_S):
+            await acquire
     except asyncio.TimeoutError:
         raise _busy(f"{what} did not become available within {QUEUE_TIMEOUT_S:g}s (TTS_QUEUE_TIMEOUT_S); retry shortly.")
 
@@ -524,6 +537,56 @@ async def _gen(fn, *args, **kwargs):
         raise
     fut.add_done_callback(_release_gen)
     return await asyncio.shield(fut)
+
+
+class _Abandoned(Exception):
+    """The generation stopped early: nobody waits for this speech any more."""
+
+
+async def _client_gone(http_request: Request) -> None:
+    """Return once the client has closed the connection (the same check as piper-tts-service's)."""
+    while True:
+        message = await http_request.receive()
+        if message["type"] == "http.disconnect":
+            return
+
+
+def _client_closed() -> HTTPException:
+    logger.info("The client went away; its speech was given up")
+    return HTTPException(status_code=499, detail="Client closed the request.")
+
+
+async def _while_client_waits(http_request: Optional[Request], work, cancel: threading.Event):
+    """Await *work* for a client; 499 when that client's connection closes first.
+
+    uvicorn and Starlette never cancel a handler whose client went away; they only
+    answer its next ``receive()`` with ``http.disconnect``. Without this a listener
+    who cut the voice off waited for the rest of what it was not to say: the next
+    speech queued behind it. Cancelling *work* takes a queued request out of the
+    queue; *cancel* ends one that is generating, in its worker thread, at the next
+    piece or batch. Without a request (a direct call) *work* is just awaited.
+    """
+    gone = asyncio.ensure_future(_client_gone(http_request)) if http_request is not None else None
+    if gone is not None:
+        # One who left while the voice was read from disk: *work* could not be stopped once begun.
+        await asyncio.sleep(0)
+        if gone.done():
+            work.close()
+            raise _client_closed()
+    task = asyncio.ensure_future(work)
+    try:
+        await asyncio.wait({task, gone} if gone else {task}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        # Also when this handler is cancelled itself: the generation must not outlive it.
+        if gone is not None:
+            gone.cancel()
+        if not task.done():
+            cancel.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    if task.cancelled():
+        raise _client_closed()
+    return task.result()
 
 
 def _require_capability(model_name: str, capability: str, switch_to: str, *,
@@ -585,6 +648,100 @@ def _attn_implementation() -> str:
     return "flash_attention_2"
 
 
+def _graph_engine():
+    """The faster-qwen3-tts model class for this load, or None for the stock decoder."""
+    wanted = CUDA_GRAPHS
+    if wanted not in ("auto", "on", "off"):
+        logger.warning("Ignoring unknown QWEN3_TTS_CUDA_GRAPHS=%r; using auto", wanted)
+        wanted = "auto"
+    if wanted == "off" or device != "cuda":
+        return None
+    if getattr(getattr(torch, "version", None), "hip", None) and wanted != "on":
+        logger.info("ROCm: the stock decoder runs (QWEN3_TTS_CUDA_GRAPHS=on tries CUDA graphs)")
+        return None
+    try:
+        from faster_qwen3_tts import FasterQwen3TTS
+    except Exception as e:
+        # Not installed (a custom image), or a release that does not import against
+        # this qwen-tts: the stock decoder still works, only slower.
+        log = logger.warning if wanted == "on" else logger.info
+        log("faster-qwen3-tts unavailable (%s: %s); the stock decoder runs", type(e).__name__, e)
+        return None
+    return FasterQwen3TTS
+
+
+def _load_graphed(engine, model_name):
+    """`model_name` decoding through CUDA graphs, or None when they cannot be set up."""
+    try:
+        fast = engine.from_pretrained(
+            model_name,
+            device="cuda:0",
+            dtype=torch.bfloat16,
+            attn_implementation=_attn_implementation(),
+        )
+    except Exception as e:
+        logger.warning(
+            "Loading '%s' with CUDA graphs failed (%s: %s); loading it with the stock decoder",
+            model_name, type(e).__name__, e)
+        gc.collect()
+        torch.cuda.empty_cache()
+        return None
+    model = GraphedModel(fast)
+    model.warmup()
+    return model
+
+
+# The warm-up utterance: a few frames are enough to run every lazy initialisation.
+_WARM_UP_TEXT = "Hallo."
+_WARM_UP_FRAMES = 8
+
+
+def _warm_up(model, model_name) -> None:
+    """Speak a few frames once on the GPU, inside the load, for the first request's sake.
+
+    The first generation after every load spent about 4.7 s more in its prefill
+    than any later one (0.6B Base, RTX 3050, CUDA graphs already captured):
+    initialisation the library defers to the first real forward pass. It is paid
+    here, while /ready still says "loading", instead of by whoever speaks next. A
+    Base model speaks with a prompt made from a second of silence. A failure only
+    costs the speed-up: the model is loaded either way.
+    """
+    if device != "cuda":
+        return
+    capabilities = AVAILABLE_MODELS.get(model_name, {}).get("capabilities", [])
+    started = time.time()
+    try:
+        if "voice_clone" in capabilities:
+            silence = (np.zeros(24000, dtype=np.float32), 24000)
+            prompt = model.create_voice_clone_prompt(ref_audio=silence, x_vector_only_mode=True)
+            model.generate_voice_clone(text=_WARM_UP_TEXT, language="Auto", voice_clone_prompt=prompt,
+                                       max_new_tokens=_WARM_UP_FRAMES)
+        elif "custom_voice" in capabilities:
+            speakers = _model_speakers(model) or BUILTIN_SPEAKERS
+            model.generate_custom_voice(text=_WARM_UP_TEXT, speaker=speakers[0], language="Auto",
+                                        max_new_tokens=_WARM_UP_FRAMES)
+        elif "voice_design" in capabilities:
+            model.generate_voice_design(text=_WARM_UP_TEXT, instruct="A calm voice.", language="Auto",
+                                        max_new_tokens=_WARM_UP_FRAMES)
+        else:
+            return
+    except Exception as e:
+        logger.warning("Warm-up generation failed (%s: %s); the first request pays for it",
+                       type(e).__name__, e)
+        return
+    logger.info("Warm-up generation took %.2fs", time.time() - started)
+
+
+def _engine_status() -> dict:
+    """What decodes for /status: `cuda_graphs` or `stock`, and why the graphs were given up."""
+    model = tts_model
+    if model is None:
+        return {"engine": None}
+    if isinstance(model, GraphedModel):
+        return {"engine": "stock" if model.broken else "cuda_graphs", "cuda_graphs_error": model.broken}
+    return {"engine": "stock"}
+
+
 def load_model(model_name=None):
     """Load a Qwen3-TTS model by name.  Unloads the previous model first if switching."""
     global tts_model, model_loaded, current_model_name, _loading, _last_load_error
@@ -608,18 +765,22 @@ def load_model(model_name=None):
                 "Model '%s' is not in the registry: every endpoint will refuse it "
                 "because its capabilities are unknown", model_name)
         logger.info(f"Loading Qwen3-TTS model: {model_name}")
-        from qwen_tts import Qwen3TTSModel
+        engine = _graph_engine()
+        tts_model = _load_graphed(engine, model_name) if engine is not None else None
+        if tts_model is None:
+            from qwen_tts import Qwen3TTSModel
 
-        tts_model = Qwen3TTSModel.from_pretrained(
-            model_name,
-            device_map=f"{device}:0" if device == "cuda" else "cpu",
-            dtype=torch.bfloat16 if device == "cuda" else torch.float32,
-            attn_implementation=_attn_implementation(),
-        )
+            tts_model = Qwen3TTSModel.from_pretrained(
+                model_name,
+                device_map=f"{device}:0" if device == "cuda" else "cpu",
+                dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+                attn_implementation=_attn_implementation(),
+            )
+        _warm_up(tts_model, model_name)
         model_loaded = True
         current_model_name = model_name
         _last_load_error = None
-        logger.info(f"Qwen3-TTS model '{model_name}' loaded on {device}")
+        logger.info(f"Qwen3-TTS model '{model_name}' loaded on {device} ({_engine_status()['engine']} decoder)")
     except Exception as e:
         _last_load_error = f"{type(e).__name__}: {e}"[:300]
         logger.error(f"Failed to load Qwen3-TTS model: {e}", exc_info=True)
@@ -632,6 +793,14 @@ def load_model(model_name=None):
     finally:
         _loading = False
     return tts_model
+
+
+def _loaded_for_nobody(loading) -> None:
+    """A load whose request is gone has ended: the model stays for the next one, and the lock is free."""
+    if not loading.cancelled():
+        loading.exception()  # mark retrieved; load_model has logged it
+    _touch_model()
+    _LOAD_LOCK.release()
 
 
 @asynccontextmanager
@@ -660,6 +829,10 @@ async def _acquire_model():
     idle TTL has unloaded a model the user explicitly switched to, reloading the
     env default instead would silently revert their choice.
 
+    A request that is cancelled while it loads (its client hung up) leaves the
+    lock to the load: the thread cannot be stopped, and it writes the globals the
+    lock guards until it ends.
+
     The request holds an admission ticket (`_admit`) from here to the end of the
     ``with`` block, and waits for the lock at most TTS_QUEUE_TIMEOUT_S (a first
     load or a model switch holds it for minutes; 503 with Retry-After, as /ready
@@ -669,10 +842,12 @@ async def _acquire_model():
     global _inflight, _active_requests
     with _admit():
         await _bounded_wait(_LOAD_LOCK.acquire(), "The model")
+        loading = None
         try:
             model = tts_model
             if model is None:
-                model = await asyncio.to_thread(load_model, _desired_model_name)
+                loading = asyncio.ensure_future(asyncio.to_thread(load_model, _desired_model_name))
+                model = await asyncio.shield(loading)
             name = current_model_name
             # Raised before the lock is released, so the reaper's re-check under the
             # same lock cannot miss this request.
@@ -681,7 +856,10 @@ async def _acquire_model():
                 _active_requests += 1
             _touch_model()
         finally:
-            _LOAD_LOCK.release()
+            if loading is None or loading.done():
+                _LOAD_LOCK.release()
+            else:
+                loading.add_done_callback(_loaded_for_nobody)
         try:
             yield model, name
         finally:
@@ -957,6 +1135,7 @@ async def status():
         "default_language": DEFAULT_LANGUAGE,
         "builtin_speakers": speakers,
         "speakers_source": speakers_source,
+        **_engine_status(),
     }
     if torch.cuda.is_available():
         status_info["gpu_name"] = torch.cuda.get_device_name(0)
@@ -1442,7 +1621,12 @@ def _split_sentences(text: str) -> list[str]:
     return merged
 
 
-def _generate_chunks(model, sentences: list[str], language: str, voice_clone_prompt, sample_rate: int = 24000) -> tuple[np.ndarray, int]:
+# Silence between two sentences of one text.
+_SENTENCE_GAP_S = 0.15
+
+
+def _generate_chunks(model, sentences: list[str], language: str, voice_clone_prompt, sample_rate: int = 24000,
+                     cancel: Optional[threading.Event] = None) -> tuple[np.ndarray, int]:
     """Generate audio for sentences in bounded batches, then concatenate with gaps.
 
     Batch mode is 2x+ faster than sequential, but the batch used to be *every*
@@ -1450,14 +1634,20 @@ def _generate_chunks(model, sentences: list[str], language: str, voice_clone_pro
     caller happened to send, on a card the whole stack shares. A paragraph was
     fine; a chapter was an OOM with no knob to turn. TTS_MAX_BATCH bounds it,
     mirroring ASR_MAX_BATCH on the NeMo services.
+
+    *cancel* ends it between two batches. A model that speaks a batch item by item
+    anyway (the CUDA graphs) gets its sentences one at a time, so it ends sooner.
     """
     prompt_item = voice_clone_prompt[0] if voice_clone_prompt else None
 
     all_audio = []
     sr = None
     start = time.time()
-    for offset in range(0, len(sentences), TTS_MAX_BATCH):
-        batch = sentences[offset:offset + TTS_MAX_BATCH]
+    batch_size = 1 if getattr(model, "one_by_one", False) else TTS_MAX_BATCH
+    for offset in range(0, len(sentences), batch_size):
+        if cancel is not None and cancel.is_set():
+            raise _Abandoned()
+        batch = sentences[offset:offset + batch_size]
         logger.info(
             f"  Generating sentences {offset + 1}-{offset + len(batch)} of "
             f"{len(sentences)} (batch of {len(batch)})..."
@@ -1478,7 +1668,7 @@ def _generate_chunks(model, sentences: list[str], language: str, voice_clone_pro
     # Interleave gaps once, across the whole sequence. Sizing the gap from the
     # rate the model actually returned matters — at any other rate the 24000
     # default produced audibly wrong pauses.
-    gap = np.zeros(int(sr * 0.15), dtype=np.float32)  # 150ms
+    gap = np.zeros(int(sr * _SENTENCE_GAP_S), dtype=np.float32)
     spaced = []
     for i, chunk in enumerate(all_audio):
         spaced.append(chunk)
@@ -1488,12 +1678,13 @@ def _generate_chunks(model, sentences: list[str], language: str, voice_clone_pro
     return np.concatenate(spaced), sr
 
 
-async def _synthesize_with_prompt(model, text: str, language: str, prompt_item) -> tuple:
+async def _synthesize_with_prompt(model, text: str, language: str, prompt_item,
+                                  cancel: Optional[threading.Event] = None) -> tuple:
     """Speak *text* in the voice of *prompt_item*; long texts are chunked."""
     sentences = _split_sentences(text)
     logger.info(f"Voice synthesis: {len(sentences)} chunk(s)")
     if len(sentences) > 1:
-        return await _gen(_generate_chunks, model, sentences, language, [prompt_item])
+        return await _gen(_generate_chunks, model, sentences, language, [prompt_item], cancel=cancel)
     wavs, sr = await _gen(
         model.generate_voice_clone,
         text=text,
@@ -1518,6 +1709,136 @@ async def _wav_response(audio, sr, headers: dict) -> Response:
     """
     body = await asyncio.to_thread(_encode_wav, np.asarray(audio), sr)
     return Response(content=body, media_type="audio/wav", headers=headers)
+
+
+# --- Streaming ---------------------------------------------------------------
+
+def _streaming_wav_header(sample_rate: int) -> bytes:
+    """PCM16 mono WAV header with unknown (maxed) sizes, as chatterbox-tts-service sends it."""
+    return struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", 0xFFFFFFFF, b"WAVE",
+        b"fmt ", 16, 1, 1, sample_rate, sample_rate * 2, 2, 16,
+        b"data", 0xFFFFFFFF,
+    )
+
+
+def _pcm16(audio) -> bytes:
+    """Model output as raw PCM16 little-endian bytes."""
+    return (np.clip(np.asarray(audio, dtype=np.float32), -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+
+def _speak_pieces(model, sentences: list[str], language: str, prompt_item, emit, cancel: threading.Event) -> None:
+    """Hand *emit* ``(pcm, sample_rate)`` as it is generated, until *cancel* (in a worker thread).
+
+    A model without the graphs speaks slower than it is listened to, and faster in
+    batches. Sentence by sentence it would be silent in the middle of a text for
+    longer than a listener waits, so its speech is handed over whole.
+    """
+    if not getattr(model, "one_by_one", False):
+        audio, sr = _generate_chunks(model, sentences, language, [prompt_item], cancel=cancel)
+        emit((_pcm16(audio), sr))
+        return
+    for index, sentence in enumerate(sentences):
+        if cancel.is_set():
+            raise _Abandoned()
+        pieces = model.stream_voice_clone(sentence, language, [prompt_item])
+        try:
+            for number, (audio, sr) in enumerate(pieces):
+                if cancel.is_set():
+                    raise _Abandoned()
+                if index and not number:
+                    emit((bytes(2 * int(sr * _SENTENCE_GAP_S)), sr))
+                emit((_pcm16(audio), sr))
+        finally:
+            # On this thread, and now: an abandoned generator holds the graphs.
+            pieces.close()
+
+
+class _SpeechStream:
+    """Speech on its way to one client: a task that generates it, and what it has made so far.
+
+    The task holds the model and its place in the queue itself (`_acquire_model`,
+    `_gen`), so a response that is never sent cannot leak them: at worst the speech
+    is generated to its end for nobody. `close` is what spares that.
+    """
+
+    def __init__(self, speak) -> None:
+        self._pieces: asyncio.Queue = asyncio.Queue()
+        self._cancel = threading.Event()
+        self._loop = asyncio.get_running_loop()
+        self._task = asyncio.ensure_future(self._run(speak))
+
+    def _emit(self, piece) -> None:
+        """Called in the worker thread."""
+        self._loop.call_soon_threadsafe(self._pieces.put_nowait, piece)
+
+    async def _run(self, speak) -> None:
+        try:
+            await speak(self._emit, self._cancel)
+        except Exception as e:
+            self._pieces.put_nowait(e)
+        else:
+            self._pieces.put_nowait(None)
+
+    async def next(self):
+        """The next ``(pcm, sample_rate)``, or None after the last one. Raises what the generation raised."""
+        piece = await self._pieces.get()
+        if isinstance(piece, Exception):
+            raise piece
+        return piece
+
+    async def close(self) -> None:
+        """Nobody listens any more: stop generating at the next piece, or leave the queue."""
+        self._cancel.set()
+        self._task.cancel()
+
+
+async def _stream_response(http_request: Optional[Request], speak, headers: dict) -> StreamingResponse:
+    """The WAV of *speak* (`_speak_pieces` behind a model) while it is generated.
+
+    The first piece is waited for here, so everything that can go wrong before it
+    (no such model, a full queue, a failed generation) is an HTTP error. After it
+    the status is on the wire, and the header names no length: a failure raises, so
+    the client sees a transfer that broke off, not a speech that ends too soon.
+    """
+    started = time.time()
+    stream = _SpeechStream(speak)
+    try:
+        first = await _while_client_waits(http_request, stream.next(), threading.Event())
+    except BaseException:
+        await stream.close()
+        raise
+    first_audio = time.time() - started
+    pcm, sr = first or (b"", 24000)
+
+    async def body():
+        sent = len(pcm)
+        try:
+            yield _streaming_wav_header(sr) + pcm
+            piece = first
+            while piece is not None:
+                piece = await stream.next()
+                if piece is not None:
+                    sent += len(piece[0])
+                    yield piece[0]
+            logger.info("Speech streamed in %.2fs (first audio after %.2fs, %.1fs audio)",
+                        time.time() - started, first_audio, sent / 2 / sr)
+        except Exception as e:
+            logger.error("Speech broke off after %.1fs of audio: %s: %s", sent / 2 / sr, type(e).__name__, e,
+                         exc_info=True)
+            raise
+        finally:
+            await stream.close()
+
+    return StreamingResponse(body(), media_type="audio/wav", headers={
+        **headers,
+        "X-Sample-Rate": str(sr),
+        "X-Time-To-First-Audio": f"{first_audio:.3f}",
+        # A proxy that collects the body would undo the streaming.
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+    }, background=BackgroundTask(stream.close))  # when the client left before the body began
 
 
 @app.get("/voices")
@@ -1668,8 +1989,14 @@ async def tts_with_saved_voice(
     voice_id: str,
     text: str = Form(...),
     lang: str = Form(""),
+    stream: bool = Form(False),
+    http_request: Request = None,
 ):
-    """Generate speech using a saved voice profile. Skips audio processing — fast."""
+    """Generate speech using a saved voice profile. Skips audio processing — fast.
+
+    With `stream`, the WAV is sent while it is generated (PCM16 mono, a header
+    without a length). The generation ends when the client's connection closes.
+    """
     _require_text(text)
     language = _resolve_language(lang)
 
@@ -1679,14 +2006,33 @@ async def tts_with_saved_voice(
     meta = await asyncio.to_thread(_load_voice_metadata, voice_id)
 
     with _as_server_error("Saved-voice TTS"):
-        # Load the model before the capability check so a cold start
-        # (failed preload) doesn't report a misleading capability error.
-        async with _acquire_model() as (model, model_name):
-            _require_capability(model_name, "voice_clone", _BASE_MODELS)
-            _require_voice_fits_model(voice_id, meta, prompt_item, model_name)
-            start_time = time.time()
+        @asynccontextmanager
+        async def speaking_model():
+            # Load the model before the capability check so a cold start
+            # (failed preload) doesn't report a misleading capability error.
+            async with _acquire_model() as (model, model_name):
+                _require_capability(model_name, "voice_clone", _BASE_MODELS)
+                _require_voice_fits_model(voice_id, meta, prompt_item, model_name)
+                yield model
 
-            audio, sr = await _synthesize_with_prompt(model, text, language, prompt_item)
+        if stream:
+            async def speak_pieces(emit, cancel):
+                async with speaking_model() as model:
+                    await _gen(_speak_pieces, model, _split_sentences(text), language, prompt_item, emit, cancel)
+
+            return await _stream_response(http_request, speak_pieces, {
+                "X-Voice-ID": voice_id,
+                "X-Language": language,
+            })
+
+        cancel = threading.Event()
+
+        async def speak():
+            async with speaking_model() as model:
+                begun = time.time()
+                return *await _synthesize_with_prompt(model, text, language, prompt_item, cancel), begun
+
+        audio, sr, start_time = await _while_client_waits(http_request, speak(), cancel)
 
         generation_time = time.time() - start_time
         audio_duration = len(audio) / sr

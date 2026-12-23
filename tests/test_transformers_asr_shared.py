@@ -72,6 +72,8 @@ def test_each_image_ships_its_modules_and_checks_its_classes_at_build_time(servi
     check = next(args for kw, args in steps if kw == "RUN" and "from transformers import" in args)
     if service == "cohere-asr-service":
         assert "CohereAsrForConditionalGeneration" in check and "CohereAsrProcessor" in check
+        assert "CohereAsrV2ForConditionalGeneration" in check and "CohereAsrV2Processor" in check
+        assert "forced_align" in check, "Transcribe 2's word timestamps need torchaudio's forced aligner"
     else:
         assert "GraniteSpeechForConditionalGeneration" in check and "GraniteSpeech5ForCTC" in check
     assert "load_silero_vad()" in check, "the VAD's bundled model must load at build time"
@@ -94,5 +96,17 @@ def test_transformers_is_pinned_exactly_and_new_enough_for_both_models():
     pin = next(line for line in lines if line.startswith("transformers"))
     assert pin.startswith("transformers=="), pin
     assert Version(pin.split("==", 1)[1]) >= Version("5.16.0"), "GraniteSpeech5ForCTC needs 5.16"
+    assert Version(pin.split("==", 1)[1]) >= Version("5.27.0"), "CohereAsrV2ForConditionalGeneration needs 5.27"
     assert not any(line.startswith(("torch", "torchaudio")) for line in lines), \
         "torch is installed from the cu128 index by the Dockerfile, not by pip from PyPI"
+
+
+@pytest.mark.parametrize("service", SERVICES)
+def test_no_model_is_kernelized_with_code_from_the_hub(service):
+    """transformers 5.26+ downloads compiled kernels at from_pretrained() unless told not to."""
+    steps = _instructions(REPO_ROOT / service / "Dockerfile")
+    assert ("ENV", "USE_HUB_KERNELS=NO") in steps
+    app = _text(service, "app.py")
+    loads = [line for line in app.splitlines() if "ForConditionalGeneration.from_pretrained(" in line
+             or "ForCTC.from_pretrained(" in line or "model_class.from_pretrained(" in line]
+    assert loads and all("use_kernels=False" in line for line in loads), loads

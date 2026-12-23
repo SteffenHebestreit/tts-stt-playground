@@ -52,7 +52,7 @@ This repository now exposes a frontend provider registry that describes which se
 | Provider id | Kind | Service | Registered when | Contracts (feature: contract) |
 |---|---|---|---|---|
 | `piper` | tts | `piper-tts-service` | always | `tts: simple-json-tts-v1`, `voice_catalog: voice-catalog-v1`, `managed_voices: custom-voice-library-v1` |
-| `qwen3` | tts | `qwen3-tts-service` | always | `tts: simple-json-tts-v1`, `voice_catalog: speaker-catalog-v1`, `model_catalog`, `model_selection`, `runtime_status`, `saved_voices: saved-voice-library-v1`, `voice_clone`, `voice_design` |
+| `qwen3` | tts | `qwen3-tts-service` | always | `tts: simple-json-tts-v1`, `voice_catalog: speaker-catalog-v1`, `model_catalog`, `model_selection`, `runtime_status`, `saved_voices: saved-voice-library-v1`, `saved_voice_stream: chunked-wav-stream-v1`, `voice_clone`, `voice_design` |
 | `chatterbox` | tts | `chatterbox-tts-service` | `ENABLE_CHATTERBOX_TTS=true` | `tts: simple-json-tts-v1`, `voice_clone: voice-clone-tts-v1`, `tts_stream: chunked-wav-stream-v1` |
 | `magpie` | tts | `magpie-tts-service` | `ENABLE_MAGPIE_TTS=true` | `tts: simple-json-tts-v1`, `voice_catalog: speaker-catalog-v1` |
 | `whisper` | stt | `stt-service` | always | `transcribe: stt-form-v1`, `detect_language: stt-detect-language-v1` (also live transcription over `/ws/stt`) |
@@ -258,6 +258,12 @@ Deletes a managed custom voice for providers that expose user-trained model life
 
 Runs speech synthesis with a saved voice profile. The adapter returns an audio payload and forwards `X-*` response headers.
 
+With the form field `stream=true` the audio is passed on while the backend generates it
+(`chunked-wav-stream-v1`, below), so the first sound does not wait for the last. A backend that does
+not know the field answers with the whole clip, which is played the same way. When the caller
+closes the connection, with or without `stream`, the backend call is cancelled and the generation
+ends: a listener who cut the voice off does not wait for the rest of it.
+
 ### `POST /api/providers/{provider_id}/voice-clone`
 
 Runs provider-scoped voice cloning through the frontend adapter. For the current `voice-clone-tts-v1` implementation, this route accepts the provider-native multipart fields and chooses the appropriate backend clone flow based on whether `ref_text` is present.
@@ -408,11 +414,15 @@ Request:
 - optional form field `initial_prompt` (what the gateway sends for `prompt`; read by `whisper`, by
   `granite-asr` as its keyword list, by `vllm-asr` as its model takes it; ignored, with a warning, by
   `cohere-asr`)
+- optional form field `transcript_mode` (read by `cohere-asr` with Cohere Transcribe 2: `verbatim`
+  or `clean`; the others do not read it)
 
 Response:
 
 - `text`: string
 - `segments`: array of `{start, end, text, ...}` when available
+- `words`: optional array of `{word, start, end}` (seconds from the start of the file), from
+  providers that time words (`cohere-asr` with Cohere Transcribe 2)
 - `language`: optional string
 - `duration`: optional number (it is what lets `benchmarks/run_german_eval.py` report a real-time factor)
 
@@ -432,16 +442,19 @@ Per-service differences worth knowing:
   Segments carry no `confidence`, because the model has none. `/detect_language` analyses only the
   first piece.
 - `parakeet` and `canary` add a per-file `status` to the error entries of `POST /transcribe-batch`.
-- `cohere-asr` and `granite-asr` have no timestamps from their models: each segment is one of the
-  service's own chunks, cut in pauses and at most `COHERE_ASR_CHUNK_S` / `GRANITE_ASR_CHUNK_S` seconds
-  long (30 by default). Only what the voice activity detector calls speech is transcribed. They add
-  `speech_seconds`, `chunks`, `truncated` and `warnings` at the top level (and `truncated` on a
-  segment that hit the token cap); `granite-asr` also takes a `keywords` field (and reads
-  `initial_prompt` the same way, a comma, semicolon or newline separated list of at most 2000) and
-  reports how many it applied in `keywords`. A failed SHA-256 check of the weights is a failed load
-  (`/ready` 503 `load_failed`, `weights_check: failed` in `/status`). `GET /status` reports
-  `supported_languages`, `default_language` and `current_model`; the gateway reads them for
-  `granite-asr`'s language list as it does for Canary's.
+- `cohere-asr` and `granite-asr`: each segment is one of the service's own chunks, cut in pauses and
+  at most `COHERE_ASR_CHUNK_S` / `GRANITE_ASR_CHUNK_S` seconds long (30 by default). Only what the
+  voice activity detector calls speech is transcribed. They add `speech_seconds`, `chunks`,
+  `truncated` and `warnings` at the top level (and `truncated` on a segment that hit the token cap);
+  `granite-asr` also takes a `keywords` field (and reads `initial_prompt` the same way, a comma,
+  semicolon or newline separated list of at most 2000) and reports how many it applied in
+  `keywords`. `cohere-asr` with Cohere Transcribe 2 (its default model) adds `words` (its own word
+  timestamps) and `transcript_mode`, takes `transcript_mode` (`verbatim`, `clean`; **422** for
+  anything else) and detects the language for an explicit `auto` (`language` is then `null`); with
+  03-2026 it has none of these. A failed SHA-256 check of the weights is a failed load (`/ready` 503
+  `load_failed`, `weights_check: failed` in `/status`). `GET /status` reports
+  `supported_languages`, `default_language` and `current_model` (`cohere-asr` also
+  `language_detection`); the gateway reads them for both language lists as it does for Canary's.
 - `vllm-asr` answers like `cohere-asr`/`granite-asr` (chunks of at most `VLLM_ASR_CHUNK_S`, 28 s; the
   same speech gate), but runs `vllm serve` for the model `VLLM_ASR_MODEL` names and sends every chunk
   of a request to it at once. Its `/status` adds `model_family`, `offered_models` and an `engine`
@@ -532,7 +545,17 @@ model that has no built-in speakers is **409**, not 400.
 
 ### `chunked-wav-stream-v1`
 
-Used by `chatterbox` (`POST /tts-stream`): a WAV header followed by audio generated sentence by
+A WAV header (PCM16 mono, both sizes `0xFFFFFFFF`: the length is not known yet) followed by audio as
+it is generated, in a chunked response. A failure after the first sound breaks the transfer off, so a
+client must treat a broken-off response as an incomplete speech, not as its end.
+
+Used by `qwen3` for a saved voice (`POST /voices/{voice_id}/tts` with `stream=true`): with the CUDA
+graphs in pieces of half a second to two seconds. The stock decoder is slower than speech, so its audio
+comes whole, in the same form.
+Everything that can fail before the first sound is an HTTP error. `X-Time-To-First-Audio` says how long
+it took.
+
+Used by `chatterbox` (`POST /tts-stream`): audio generated sentence by
 sentence, with `CHATTERBOX_CHUNK_GAP_MS` of silence between sentences. Text longer than
 `MAX_TEXT_CHARS` is 413 before any audio is sent; a model that fails to load is an HTTP 500 with a
 detail, not a truncated stream. `POST /tts` and `/clone` use the same chunking and report

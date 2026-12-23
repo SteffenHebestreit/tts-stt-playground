@@ -12,3 +12,7 @@ soundfile>=0.14.0
 librosa>=0.11.0
 numpy>=1.26.4,<2.0.0
 httpx>=0.28.1
+# CUDA-graph decoding (graphed_model.py, QWEN3_TTS_CUDA_GRAPHS). The 0.3 line is the
+# last one built on qwen-tts and transformers 4.x; 0.4 moves to transformers 5 and
+# qwen-tts-hf, which this image does not run.
+faster-qwen3-tts>=0.3.1,<0.4.0

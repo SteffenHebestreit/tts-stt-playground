@@ -53,6 +53,15 @@ Any other checkpoint of these four kinds works too: the family is read from its
 its languages are the family's (`VLLM_ASR_SUPPORTED_LANGUAGES` overrides them), and
 `VLLM_ASR_MAX_MODEL_LEN` / `VLLM_ASR_EXTRA_ARGS` take what it needs.
 
+**Cohere Transcribe 2** (`model_type` `cohere_asr_v2`) is not one of them yet: vLLM
+serves it only from the pre-release image `vllm/vllm-openai:cohere-asr-v2`, with the
+checkpoint in vLLM's own layout (`CohereLabs/cohere-transcribe-2.0-vllm`), while this
+service is built on the 0.31.0 release for all four families above. Like any
+`model_type` it does not know, it is refused before the engine starts.
+cohere-asr-service runs Transcribe 2 through transformers, with the 10 ms word times
+vLLM does not serve (it serves the 80 ms CTC head's). Worth adding once a vLLM release
+has it.
+
 **Whisper.** Plain `openai/whisper-large-v3-turbo` runs as well, but under vLLM (greedy,
 no temperature fallback) it answered whole German parliament speeches with just "Vielen
 Dank." (measured 2026-10-22 on VoxPopuli: 16.6 % WER against 11.5 % for the primeline

@@ -283,16 +283,19 @@ def _load_granite() -> LoadedModel:
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     else:
         dtype = torch.float32
+    # use_kernels=False: since transformers 5.26 from_pretrained() otherwise replaces
+    # layers with compiled kernels it downloads from the Hugging Face Hub (the image
+    # also sets USE_HUB_KERNELS=NO).
     if family == FAMILY_CTC:
         from transformers import GraniteSpeech5ForCTC, GraniteSpeech5Processor
 
         processor = GraniteSpeech5Processor.from_pretrained(model_dir)
-        model = GraniteSpeech5ForCTC.from_pretrained(model_dir, dtype=dtype)
+        model = GraniteSpeech5ForCTC.from_pretrained(model_dir, dtype=dtype, use_kernels=False)
     else:
         from transformers import GraniteSpeechForConditionalGeneration, GraniteSpeechProcessor
 
         processor = GraniteSpeechProcessor.from_pretrained(model_dir)
-        model = GraniteSpeechForConditionalGeneration.from_pretrained(model_dir, dtype=dtype)
+        model = GraniteSpeechForConditionalGeneration.from_pretrained(model_dir, dtype=dtype, use_kernels=False)
     try:
         model.to(device)
     except BaseException as e:

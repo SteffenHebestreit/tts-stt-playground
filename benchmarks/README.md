@@ -271,7 +271,9 @@ docker compose --profile qwen3-asr up -d qwen3-asr-service
 python benchmarks/run_german_eval.py $EVAL --url http://localhost:5002/transcribe \
   --label qwen3-asr --out r-qwen3.json
 
-# Cohere Transcribe (profile cohere-asr)
+# Cohere Transcribe 2 (profile cohere-asr); 2 Nano and 03-2026 are the same
+# service with COHERE_ASR_MODEL=CohereLabs/cohere-transcribe-2.0-nano or
+# evewashere/cohere-transcribe-03-2026-ungated
 docker compose --profile cohere-asr up -d cohere-asr-service
 python benchmarks/run_german_eval.py $EVAL --url http://localhost:5009/transcribe \
   --label cohere-asr --out r-cohere.json
@@ -298,8 +300,9 @@ python benchmarks/run_german_eval.py $EVAL --base-url http://localhost:3000 \
   --provider cohere-asr --label cohere-asr --out r-cohere.json
 ```
 
-Cohere Transcribe and Granite take the language from the request (neither
-identifies it), so `--language de` decides what they transcribe in. Both put a
+Cohere Transcribe and Granite take the language from the request, so
+`--language de` decides what they transcribe in (`--language auto` lets Cohere
+Transcribe 2 detect it; Granite and 03-2026 cannot). Both put a
 voice activity detector in front of the model; on read speech such as MLS it
 changes nothing measurable (Cohere: 5.20 % WER with it off, 5.12 % on), and the
 detector itself costs about 0.1 s per clip.
@@ -310,7 +313,7 @@ with the bootstrap, not as a ranking):
 
 | Provider | WER | CER | Warm median / p95 | RTF | VRAM |
 |---|---|---|---|---|---|
-| `cohere-asr` (Cohere Transcribe 03-2026) | 5.12 % | 2.65 % | 0.42 s / 0.62 s | 0.028 | 4.2 GB |
+| `cohere-asr` (Cohere Transcribe 03-2026; Transcribe 2 not measured here yet) | 5.12 % | 2.65 % | 0.42 s / 0.62 s | 0.028 | 4.2 GB |
 | `granite-asr` (granite-speech-5.0-2b) | 6.55 % | 2.71 % | 1.68 s / 2.49 s | 0.108 | 4.7 GB |
 | `granite-asr` (granite-speech-5.0-470m-turboctc) | 5.69 % | 2.96 % | 0.16 s / 0.19 s | 0.010 | 1.2 GB |
 

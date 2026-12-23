@@ -52,6 +52,12 @@ RUN pip3 install --no-cache-dir "torch==${TORCH_VERSION}" "torchaudio==${TORCHAU
         --index-url https://download.pytorch.org/whl/cu128 && \
     python3 -c "import sys, torch; cuda = torch.version.cuda; archs = torch._C._cuda_getArchFlags().split(); print('torch', torch.__version__, 'built for CUDA', cuda, 'kernels for', ' '.join(archs)); sys.exit(0 if cuda == '12.8' and 'sm_120' in archs else 'FATAL: this torch build is not CUDA 12.8 with sm_120 (Blackwell, RTX 50 series) kernels; set TORCH_VERSION/TORCHAUDIO_VERSION to a release that has a cu128 wheel')"
 
+# transformers 5.26 and later swap model layers for compiled kernels downloaded from
+# the Hugging Face Hub when a model loads, unless told not to. Both apps pass
+# use_kernels=False; this switches the Hub kernels off for anything else in the image
+# too, so no code is fetched at run time and a model runs the same on every start.
+ENV USE_HUB_KERNELS=NO
+
 # Application dependencies. torch and torchaudio are HELD by a constraint file: a
 # transformers or silero-vad release that wants another torch fails the resolver right
 # here, instead of downloading a different, non-cu128 torch and failing only at the
@@ -67,9 +73,10 @@ RUN printf 'torch==%s\ntorchaudio==%s\n' "${TORCH_VERSION}" "${TORCHAUDIO_VERSIO
     python3 -c "import sys, torch; cuda = torch.version.cuda; archs = torch._C._cuda_getArchFlags().split(); print('torch', torch.__version__, 'built for CUDA', cuda, 'kernels for', ' '.join(archs)); sys.exit(0 if cuda == '12.8' and 'sm_120' in archs else 'FATAL: this torch build is not CUDA 12.8 with sm_120 (Blackwell, RTX 50 series) kernels; set TORCH_VERSION/TORCHAUDIO_VERSION to a release that has a cu128 wheel')"
 
 # Fail the build, not the first model load, when the installed transformers has no
-# native Cohere Transcribe classes (they arrived in 5.4) or the VAD cannot load its
-# bundled model. No GPU and no network needed.
-RUN python3 -c "from transformers import CohereAsrForConditionalGeneration, CohereAsrProcessor; from silero_vad import load_silero_vad; load_silero_vad()" && \
+# native Cohere Transcribe classes (03-2026 arrived in 5.4, Transcribe 2 in 5.27), the
+# torchaudio forced aligner Transcribe 2's word timestamps use is missing, or the VAD
+# cannot load its bundled model. No GPU and no network needed.
+RUN python3 -c "from transformers import CohereAsrForConditionalGeneration, CohereAsrProcessor, CohereAsrV2ForConditionalGeneration, CohereAsrV2Processor; from torchaudio.functional import forced_align, merge_tokens; from silero_vad import load_silero_vad; load_silero_vad()" && \
     rm -rf /root/.cache
 
 # Copy application code
@@ -85,8 +92,8 @@ COPY origin_guard.py .
 # The weights land in /root/.cache/huggingface (the cohere-asr-cache volume).
 EXPOSE 5009
 
-# start-period covers a first start that downloads the ~4.1 GB checkpoint and
-# hashes it.
+# start-period covers a first start that downloads the checkpoint (~4.3 GB for
+# Transcribe 2, ~0.9 GB for 2 Nano, ~4.1 GB for 03-2026) and hashes it.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
     CMD curl -f http://localhost:5009/health || exit 1
 

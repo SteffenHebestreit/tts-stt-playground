@@ -6,19 +6,32 @@ WORKDIR /app
 # (sox: qwen-tts imports the `sox` Python package, which only warns if the
 # binary is missing; the 12Hz models used here never call it. Kept in line with
 # the CUDA image to silence that warning.)
-RUN apt-get update && apt-get install -y \
-    python3.11 \
-    python3.11-dev \
-    python3-pip \
-    curl \
-    git \
-    ffmpeg \
-    libsndfile1 \
-    sox \
+#
+# python3.11 comes from the deadsnakes PPA, NOT from Ubuntu 22.04, whose package is
+# the release candidate 3.11.0~rc1. Its asyncio.Semaphore can lose a wake-up when a
+# waiter is cancelled (python/cpython#90155), and a caller who hangs up while queued
+# cancels one: every later request then waits TTS_QUEUE_TIMEOUT_S for a free slot
+# and gets a 503. The rest of the block is explained in canary-asr-service/Dockerfile.
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        software-properties-common gpg-agent ca-certificates && \
+    add-apt-repository -y ppa:deadsnakes/ppa && \
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove software-properties-common && \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        python3.11 \
+        python3.11-dev \
+        python3-pip \
+        curl \
+        git \
+        ffmpeg \
+        libsndfile1 \
+        sox \
     && rm -rf /var/lib/apt/lists/*
 
 RUN ln -sf /usr/bin/python3.11 /usr/bin/python3 && \
     ln -sf /usr/bin/python3.11 /usr/bin/python
+RUN python3 -c "import sys; assert sys.version_info.releaselevel == 'final', 'python %s is a pre-release' % sys.version.split()[0]"
 
 RUN pip3 install --no-cache-dir --upgrade pip setuptools wheel
 
@@ -35,6 +48,8 @@ COPY app.py .
 # Request-body limit and cross-origin guard, imported by app.py at startup.
 COPY body_limit.py .
 COPY origin_guard.py .
+# CUDA-graph decoding (QWEN3_TTS_CUDA_GRAPHS; off on ROCm unless set to `on`).
+COPY graphed_model.py .
 
 EXPOSE 5004
 
